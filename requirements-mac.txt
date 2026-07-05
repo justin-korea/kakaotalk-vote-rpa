@@ -1,0 +1,5 @@
+-r requirements.txt
+pyobjc-core==10.3.1
+pyobjc-framework-ApplicationServices==10.3.1
+pyobjc-framework-Quartz==10.3.1
+pyobjc-framework-Cocoa==10.3.1

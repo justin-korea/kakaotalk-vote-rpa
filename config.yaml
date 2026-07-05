@@ -1,0 +1,9 @@
+# 공통 RPA 타이밍 (방별 투표 패턴·개수는 rooms.json)
+# 투표 탭 좌표: python3 calibrate_vote_tab.py 로 vote_tab_pos.json 생성
+
+app_name: KakaoTalk
+
+comments:
+  chat_scroll_rounds: 12
+  vote_scroll_rounds: 15
+  room_pause_sec: 0.5

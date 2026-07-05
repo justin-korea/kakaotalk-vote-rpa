@@ -1,0 +1,34 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 로컬 설정·비밀
+.env
+.env.*
+config.local.yaml
+config.local.db.yaml
+
+# 추출 결과 (방·URL 민감)
+vote_urls.json
+vote_urls/
+vote_urls_*.json
+
+# 실행 로그
+*.log
+
+# 캘리브레이션 (화면·해상도별)
+vote_tab_pos.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
