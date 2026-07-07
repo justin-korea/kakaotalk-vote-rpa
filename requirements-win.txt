@@ -1,4 +1,5 @@
 -r requirements.txt
 pywin32>=306
-# UI 트리 구현 시 (선택)
-# uiautomation>=2.0.18
+uiautomation>=2.0.18
+Pillow>=10.0.0
+winocr>=0.0.15

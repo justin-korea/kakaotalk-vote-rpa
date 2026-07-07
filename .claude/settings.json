@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-Process *)",
+      "Bash(python -m pytest tests/ -q)"
+    ]
+  }
+}

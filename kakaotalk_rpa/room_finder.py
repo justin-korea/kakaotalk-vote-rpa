@@ -26,6 +26,7 @@ from kakaotalk_rpa.ax import (
     press_shortcut,
     read_node,
 )
+from kakaotalk_rpa.platform.keys import KEY_HOME
 from kakaotalk_rpa.search import (
     OpenRoomResult,
     _collect_matches,
@@ -45,7 +46,6 @@ CLICK_WAIT_SEC = 0.3
 # 채팅 목록이 중간쯤에 있을 때: 위로 올리며 탐색 → 맨 위 고정
 CHATLIST_SCROLL_UP_BATCHES = 6
 CHATLIST_SCROLL_TO_TOP_ROUNDS = 14
-KEY_HOME = 115  # macOS Home — 목록 맨 위 시도
 
 METHOD_CHATLIST = "chatlist"        # 기본: 채팅 탭 목록 AX 읽기 (검색창 미사용)
 METHOD_UI_SEARCH = "ui_search"      # 폴백: Cmd+F 검색 (목록에 없을 때만)
@@ -62,6 +62,9 @@ class StrategyResult:
 
 
 def _main_window(root: Any) -> Any:
+    node = read_node(root)
+    if node.role == "AXWindow" and (node.title or "") in ("카카오톡", "KakaoTalk"):
+        return root
     windows = []
     for ch in (_ax_get(root, "AXChildren") or []):
         node = read_node(ch)
@@ -264,13 +267,54 @@ def click_room_in_chatlist_now(pid: int, room_name: str, *, timeout: float = CHA
 
 
 def _find_via_ui_search(pid: int, query: str, deadline: float) -> Optional[StrategyResult]:
-    """목록에 없을 때만: Cmd+F 검색. 정확 일치 발견 즉시 반환."""
+    """목록에 없을 때만: 채팅 필터 검색."""
+    from kakaotalk_rpa.platform.loader import current_platform
+
     t0 = time.perf_counter()
     activate_app(pid)
     input_q = _input_query_for_search(query)
     fill_kakaotalk_search(input_q, pid=pid)
 
     query_exact = query.strip()
+
+    if current_platform() == "win":
+        from kakaotalk_rpa.platform.win.win32_ui import find_best_room_hwnd
+        from kakaotalk_rpa.platform.win.ax import HwndElement
+
+        match = find_best_room_hwnd(pid, query_exact) or find_best_room_hwnd(pid, input_q)
+        if match:
+            hwnd, label = match
+            el = HwndElement(
+                hwnd=hwnd,
+                _label=label,
+                _role="AXStaticText",
+                _value=label,
+            )
+            return StrategyResult(
+                method=METHOD_UI_SEARCH,
+                method_label="채팅방 필터 Ctrl+F (Win32)",
+                matched_label=label,
+                element=el,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+        # 필터 후 목록에 1개만 남은 경우 — 필터 아래 첫 행
+        from kakaotalk_rpa.platform.win.win32_ui import find_chat_filter_edit
+
+        field = find_chat_filter_edit(pid)
+        el = HwndElement(
+            hwnd=field.hwnd,
+            _label=query_exact,
+            _role="AXTextField",
+            _value=input_q,
+        )
+        return StrategyResult(
+            method=METHOD_UI_SEARCH,
+            method_label="채팅방 필터 검색 (목록 첫 행)",
+            matched_label=query_exact,
+            element=el,
+            elapsed_sec=time.perf_counter() - t0,
+        )
+
     while time.time() < deadline:
         ui = _load_ui(pid, refresh=True)
         matches = _collect_matches(pid, query, ui)
@@ -289,7 +333,19 @@ def _find_via_ui_search(pid: int, query: str, deadline: float) -> Optional[Strat
 
 
 def click_room_via_search_now(pid: int, room_name: str, *, timeout: float = SEARCH_TIMEOUT_SEC) -> str:
-    """검색 결과에서 정확 일치 발견 → 방 이름 텍스트 영역 즉시 더블클릭."""
+    """검색(채팅 필터) 결과에서 정확 일치 방 더블클릭."""
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() == "win":
+        from kakaotalk_rpa.platform.win.win32_ui import open_room_via_chat_filter
+        from kakaotalk_rpa.search import find_chat_window_title
+
+        activate_app(pid)
+        open_room_via_chat_filter(pid, room_name)
+        if find_chat_window_title(pid, room_name):
+            return room_name.strip()
+        raise AccessibilityError(f"검색 후 채팅창이 열리지 않음: {room_name!r}")
+
     from kakaotalk_rpa.ax import click_at, element_center
 
     activate_app(pid)
@@ -412,11 +468,18 @@ def open_room(
 
     opened = found.method == METHOD_OPEN_WINDOW
     if click and found.element and not opened:
-        center = element_center(found.element)
-        if not center:
-            raise AccessibilityError("클릭 좌표를 계산하지 못했습니다.")
+        from kakaotalk_rpa.platform.loader import current_platform
+
         activate_app(pid)
-        click_at(center[0], center[1])
+        if current_platform() == "win" and found.method == METHOD_UI_SEARCH:
+            from kakaotalk_rpa.platform.win.win32_ui import open_room_via_chat_filter
+
+            open_room_via_chat_filter(pid, match_q)
+        else:
+            center = element_center(found.element)
+            if not center:
+                raise AccessibilityError("클릭 좌표를 계산하지 못했습니다.")
+            click_at(center[0], center[1])
         time.sleep(CLICK_WAIT_SEC)
         title = find_chat_window_title(pid, match_q)
         opened = bool(title)

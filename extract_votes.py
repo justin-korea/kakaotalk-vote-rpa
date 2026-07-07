@@ -11,8 +11,17 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+# UTF-8 인코딩 설정
+if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+    import io
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+
 from kakaotalk_rpa.room_registry import DEFAULT_REGISTRY, RoomRegistry
-from kakaotalk_rpa.vote_extractor import RoomExtractResult, VoteConfig, extract_all_rooms
+from kakaotalk_rpa.vote_extractor import (
+    RoomExtractResult,
+    VoteConfig,
+    extract_all_rooms_resumable,
+)
 
 DEFAULT_OUTPUT = Path("vote_urls.json")
 DEFAULT_CONFIG = Path("config.yaml")
@@ -120,6 +129,31 @@ def write_date_url_files(
     return written
 
 
+def build_payload(results: List[RoomExtractResult], *, extracted_at: str) -> dict:
+    """results → 최종 저장 형식(payload). 진행 중 저장·최종 저장에 공용으로 쓴다."""
+    by_date = group_urls_by_date(results, extracted_at=extracted_at)
+
+    rooms_out: List[dict[str, Any]] = []
+    for r in results:
+        d = r.to_dict()
+        for vote in d.get("votes") or []:
+            vote["date"] = vote_date_key(str(vote.get("vote_title") or ""))
+        rooms_out.append(d)
+
+    return {
+        "extracted_at": extracted_at,
+        "room_count": len(results),
+        "total_urls": sum(r.url_count for r in results),
+        "dates": list(by_date.keys()),
+        "by_date": {
+            day: {"url_count": b["url_count"], "urls": b["urls"]}
+            for day, b in by_date.items()
+        },
+        "rooms": rooms_out,
+        "_by_date_full": by_date,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="오픈채팅방 투표 URL 추출 (2단계)")
     p.add_argument("-r", "--registry", type=Path, default=DEFAULT_REGISTRY)
@@ -127,6 +161,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--room", help="특정 방만 처리")
     p.add_argument("--dry-run", action="store_true", help="JSON 저장 없이 stdout만")
+    p.add_argument(
+        "--restart",
+        action="store_true",
+        help="이전 결과를 무시하고 모든 방을 처음부터 다시 추출",
+    )
     return p
 
 
@@ -144,46 +183,48 @@ def main(argv: list[str] | None = None) -> int:
         rooms = list(registry.rooms)
 
     config = VoteConfig.load(args.config if args.config.exists() else None)
-    results = extract_all_rooms(rooms, config=config)
+    output_path = None if args.dry_run else args.output
+
+    def save_progress(current_results: List[RoomExtractResult]) -> None:
+        if not output_path:
+            return
+        extracted_at = datetime.now(timezone.utc).isoformat()
+        payload = build_payload(current_results, extracted_at=extracted_at)
+        by_date_full = payload.pop("_by_date_full")
+        output_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        write_date_url_files(by_date_full, output_path)
+
+    results = extract_all_rooms_resumable(
+        rooms,
+        config=config,
+        output_path=output_path,
+        force=args.restart,
+        on_progress=save_progress,
+    )
 
     extracted_at = datetime.now(timezone.utc).isoformat()
-    by_date = group_urls_by_date(results, extracted_at=extracted_at)
+    payload = build_payload(results, extracted_at=extracted_at)
+    by_date_full = payload.pop("_by_date_full")
 
-    # rooms[].votes[] 에 date 필드 부여
-    rooms_out: List[dict[str, Any]] = []
-    for r in results:
-        d = r.to_dict()
-        for vote in d.get("votes") or []:
-            vote["date"] = vote_date_key(str(vote.get("vote_title") or ""))
-        rooms_out.append(d)
-
-    payload = {
-        "extracted_at": extracted_at,
-        "room_count": len(results),
-        "total_urls": sum(r.url_count for r in results),
-        "dates": list(by_date.keys()),
-        "by_date": {
-            day: {"url_count": b["url_count"], "urls": b["urls"]}
-            for day, b in by_date.items()
-        },
-        "rooms": rooms_out,
-    }
-
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
     if args.dry_run:
-        print(text)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        args.output.write_text(text + "\n", encoding="utf-8")
-        date_files = write_date_url_files(by_date, args.output)
+        save_progress(results)
         print(
             f"저장: {args.output} "
             f"({payload['total_urls']} URLs / {payload['room_count']} rooms)"
         )
-        for day, bucket in by_date.items():
+        for day, bucket in by_date_full.items():
             print(f"  · {day}: {bucket['url_count']} URLs")
-        if date_files:
-            out_dir = args.output.with_suffix("") if args.output.suffix else args.output
-            print(f"날짜별: {out_dir}/YYYY-MM-DD.json|.txt")
+        out_dir = args.output.with_suffix("") if args.output.suffix else args.output
+        print(f"날짜별: {out_dir}/YYYY-MM-DD.json|.txt")
+        print(
+            "중간에 멈추면 같은 명령을 다시 실행하세요 — "
+            "이미 끝난 방은 건너뛰고 이어서 진행합니다 (전부 다시 하려면 --restart)."
+        )
 
     ok = all(r.status == "ok" and r.url_count > 0 for r in results)
     return 0 if ok else 1

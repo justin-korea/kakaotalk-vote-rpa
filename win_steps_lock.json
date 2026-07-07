@@ -1,0 +1,67 @@
+{
+  "version": 2,
+  "confirmed": [1, 2],
+  "steps": {
+    "1": {
+      "name": "카카오톡 실행·메인 창·채팅 탭",
+      "probe": "python scripts/win_step_probe.py --step 1",
+      "frozen": [
+        "kakaotalk_rpa/platform/win/win32_ui.py:prepare_kakaotalk_window",
+        "kakaotalk_rpa/platform/win/layout.py:chat_tab,first_room_row"
+      ]
+    },
+    "2": {
+      "name": "채팅방 필터 검색",
+      "probe": "python scripts/win_step_probe.py --step 2 --room \"방이름\"",
+      "frozen": [
+        "kakaotalk_rpa/platform/win/win32_ui.py:fill_chat_filter,find_chat_filter_edit"
+      ],
+      "note": "채팅방 더블클릭(filtered_room_row)은 3단계 전 준비 — 별도 단계 아님"
+    },
+    "3": {
+      "name": "채팅방 메뉴 → ↓×3 톡게시판 선택",
+      "probe": "python scripts/win_step_probe.py --step 3 --room \"방이름\" --click",
+      "frozen": [
+        "kakaotalk_rpa/chat_harvest.py:enter_talkboard_via_menu",
+        "kakaotalk_rpa/platform/win/chat_window.py:resolve_header_menu_pos",
+        "kakaotalk_rpa/platform/win/layout.py:chat_header_menu"
+      ]
+    },
+    "4": {
+      "name": "톡게시판 창 + 공지 목록(첫 화면) 확인",
+      "probe": "python scripts/win_step_probe.py --step 4 --room \"방이름\" --click",
+      "frozen": [
+        "kakaotalk_rpa/chat_harvest.py:verify_talkboard_notice_screen",
+        "kakaotalk_rpa/platform/win/talkboard.py:is_on_notice_tab_win,talkboard_screen_state_win"
+      ]
+    },
+    "5": {
+      "name": "투표 탭 진입",
+      "probe": "python scripts/win_step_probe.py --step 5 --room \"방이름\" --click",
+      "frozen": [
+        "kakaotalk_rpa/platform/win/talkboard.py:ensure_talkboard_vote_tab_win,resolve_vote_tab_click_pos",
+        "kakaotalk_rpa/platform/win/layout.py:vote_tab",
+        "kakaotalk_rpa/chat_harvest.py:_click_talkboard_vote_tab"
+      ]
+    },
+    "6": {
+      "name": "투표 카드 선택",
+      "probe": "python scripts/win_step_probe.py --step 6 --room \"방이름\" --click",
+      "frozen": [
+        "kakaotalk_rpa/platform/win/talkboard.py:click_talkboard_vote_title_win",
+        "kakaotalk_rpa/platform/win/layout.py:vote_first_row,vote_second_row"
+      ]
+    },
+    "7": {
+      "name": "투표 상세 · 이전 댓글 보기",
+      "probe": "python scripts/win_step_probe.py --step 7",
+      "frozen": []
+    },
+    "8": {
+      "name": "댓글 URL 수집",
+      "probe": "python scripts/win_step_probe.py --step 8",
+      "frozen": []
+    }
+  }
+}
+

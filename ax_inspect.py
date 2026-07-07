@@ -19,7 +19,7 @@ from kakaotalk_rpa.ax import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="카카오톡 macOS 접근성 트리를 Inspector처럼 출력합니다.",
+        description="카카오톡 접근성 트리를 Inspector처럼 출력합니다 (macOS AX / Windows UIA).",
     )
     parser.add_argument(
         "--app-name",

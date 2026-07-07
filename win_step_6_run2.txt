@@ -1,0 +1,12 @@
+단계 6: 투표 카드 선택
+
+=== 6단계: 투표 카드 선택 ===
+
+[방] '🌿블로그, 클립 1포방🌿'
+[설정] count=1 patterns=['공감&투표'] target_date='today' row_index=1
+[톡게시판] status=error
+  note: 검색 후 채팅창이 열리지 않음: '🌿블로그, 클립 1포방🌿'
+[투표탭 재시도] verified=False pos=None
+[투표탭 재시도2] verified=False pos=None
+[목록] 0개: []
+[FAIL] 조건에 맞는 투표 없음

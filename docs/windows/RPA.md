@@ -39,11 +39,11 @@ pip install -r requirements-win.txt
 
 | 우선순위 | 함수 | 용도 |
 |---------|------|------|
-| 1 | `find_kakaotalk_pid`, `activate_app` | ✅ 스켈레톤 있음 |
-| 2 | `click_at`, `move_mouse`, `mouse_scroll_at`, `press_shortcut` | ✅ ctypes 기본 |
-| 3 | `iter_static_text_values`, `element_center` | 채팅 목록·투표 제목 |
-| 4 | `app_root`, `_ax_get`, `read_node` | UIA 루트·속성 |
-| 5 | `fill_kakaotalk_search` | 방 검색 폴백 |
+| 1 | `find_kakaotalk_pid`, `activate_app` | ✅ |
+| 2 | `click_at`, `move_mouse`, `mouse_scroll_at`, `press_shortcut` | ✅ |
+| 3 | `iter_static_text_values`, `element_center` | ✅ (UIA + Win32 폴백) |
+| 4 | `app_root`, `_ax_get`, `read_node` | ✅ (UIA + Win32 폴백) |
+| 5 | `fill_kakaotalk_search` | ✅ (Ctrl+F / 클립보드) |
 
 Mac과 **동일한 함수 시그니처**를 유지하면 `chat_harvest.py` 수정 없이 동작합니다.
 

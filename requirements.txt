@@ -1,3 +1,2 @@
-# 공통 (macOS RPA + Windows EDB)
+# 공통 (RPA 방식)
 pyyaml>=6.0
-pycryptodome>=3.20

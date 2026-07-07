@@ -19,9 +19,11 @@ from ApplicationServices import (
     kAXPressAction,
 )
 from Quartz import (
+    CGEventCreate,
     CGEventCreateKeyboardEvent,
     CGEventCreateMouseEvent,
     CGEventCreateScrollWheelEvent,
+    CGEventGetLocation,
     CGEventKeyboardSetUnicodeString,
     CGEventPost,
     CGEventSetFlags,
@@ -820,3 +822,9 @@ def list_attribute_names(element: Any) -> List[str]:
     if err != kAXErrorSuccess or not names:
         return []
     return [_ax_str(n) for n in names]
+
+
+def get_mouse_pos() -> tuple[float, float]:
+    """현재 마우스 커서 화면 좌표."""
+    point = CGEventGetLocation(CGEventCreate(None))
+    return float(point.x), float(point.y)

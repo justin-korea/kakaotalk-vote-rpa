@@ -27,6 +27,7 @@ vote_urls_*.json
 
 # 캘리브레이션 (화면·해상도별)
 vote_tab_pos.json
+win_layout.json
 
 # IDE
 .idea/

@@ -25,11 +25,16 @@ activate_app = _ax.activate_app
 app_root = _ax.app_root
 _ax_get = _ax._ax_get
 _ax_str = _ax._ax_str
+_read_role = _ax._read_role
+_read_identifier = _ax._read_identifier
+_read_value = _ax._read_value
+_read_description = getattr(_ax, "_read_description", lambda e: "")
 _parse_ax_point = _ax._parse_ax_point
 _parse_ax_size = _ax._parse_ax_size
 element_center = _ax.element_center
 element_size = _ax.element_size
 is_element_visible = _ax.is_element_visible
+get_mouse_pos = _ax.get_mouse_pos
 click_at = _ax.click_at
 move_mouse = _ax.move_mouse
 mouse_scroll_at = _ax.mouse_scroll_at
@@ -85,11 +90,16 @@ __all__ = [
     "app_root",
     "_ax_get",
     "_ax_str",
+    "_read_role",
+    "_read_identifier",
+    "_read_value",
+    "_read_description",
     "_parse_ax_point",
     "_parse_ax_size",
     "element_center",
     "element_size",
     "is_element_visible",
+    "get_mouse_pos",
     "click_at",
     "move_mouse",
     "mouse_scroll_at",

@@ -1,0 +1,55 @@
+단계 1: 카카오톡 실행·메인 창·채팅 탭
+
+=== 1단계: 카카오톡 실행·메인 창·채팅 탭 ===
+
+[OK] PID: 20340
+
+[창 배치] 우측 1/3 너비 · 세로 최대 …
+     적용 후 rect: (1280, 0, 1920, 1032)
+[OK] 메인 HWND: 328934
+     class='EVA_Window_Dblclk' title='카카오톡'
+     rect (l,t,r,b)= (1280, 0, 1920, 1032)
+
+채팅 탭: 화면 (1315, 116) | 창 안쪽에서 왼쪽 5.5% · 위에서 11.2%
+첫 방 행: 화면 (1449, 169) | 창 안쪽에서 왼쪽 26.4% · 위에서 16.4%
+
+[필터 영역 rect] (1304, 121, 1592, 144)
+
+→ 좌표 보정: python scripts/win_calibrate.py
+→ 보정 확인: python scripts/win_calibrate.py --show
+
+[Win32 Edit 컨트롤] 6개
+  hwnd=328820 rect=(1346, 31, 1346, 31) text=''
+  hwnd=1248084 rect=(1404, 95, 1790, 118) text=''
+  hwnd=328860 rect=(1397, 13, 1425, 38) text=''
+  hwnd=328862 rect=(1429, 13, 1457, 38) text=''
+  hwnd=328872 rect=(1461, 13, 1489, 38) text=''
+  hwnd=328874 rect=(1493, 13, 1521, 38) text=''
+
+[is_chat_tab_active] True
+
+[EVA View/Ctrl 목록]
+  EVA_ChildWindow => OnlineMainView_0x000604e8
+  EVA_ChildWindow_Dblclk => LockModeView_0x00080116
+  EVA_VH_ListControl_Dblclk => ChatRoomListCtrl_0x000a0480
+  EVA_VH_ListControl_Dblclk => ContactListCtrl_0x000904a2
+  EVA_VH_ListControl_Dblclk => SearchListCtrl_0x000504b6
+  EVA_VH_ListControl_Dblclk => SearchListCtrl_0x0011055e
+  EVA_Window => ChatRoomListView_0x00050864
+  EVA_Window => ContactListView_0x00050500
+  EVA_Window => MoreView_0x001209da
+
+[UIA 루트] role='AXWindow' title='카카오톡'
+
+[UIA 트리 depth≤4 (필터: Chat|Contact|Online)]
+    [AXScrollArea] title='ChatRoomListView_0x00050864' value='ChatRoomListView_0x00050864' desc='창' id='1150'
+      [AXScrollArea] title='ChatRoomListCtrl_0x000a0480' value='ChatRoomListCtrl_0x000a0480' desc='창' id='1003'
+
+[UIA 텍스트 샘플 (채팅방 이름 노출 여부)]
+  (채팅방 이름 텍스트 없음 — Win32/좌표 방식 필요 가능)
+
+--- 1단계 체크리스트 ---
+[ ] win_show_coords.py 실행 시 ①이 채팅 탭 위인가?
+[ ] ②가 채팅방 검색창(친구 검색 X)인가?
+[ ] ③이 목록 첫 번째 방 행 근처인가?
+[ ] 채팅/친구 탭 전환이 필요하면 알려주세요 (좌표 수정)

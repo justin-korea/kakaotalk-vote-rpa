@@ -1,0 +1,425 @@
+"""Windows 내장 OCR(Windows.Media.Ocr, winocr 패키지)로 화면 텍스트 판독.
+
+카카오톡 톡게시판(MoimFeedView) 패널은 커스텀 렌더링(EVA 프레임워크)이라
+UI Automation·Win32 GetWindowText·클립보드 복사 중 어떤 방법으로도 내용을
+읽을 수 없다 (2026-07-06 실측 확인: 자식 요소가 스크롤바 1개뿐, 화면에는
+내용이 분명히 보이지만 접근성 트리에는 전혀 노출되지 않음).
+이 모듈은 해당 창을 스크린샷으로 캡처해 OCR로 텍스트를 얻는 유일한 대안 경로다.
+
+OCR은 완벽하지 않다 (예: "댓글" → "닷글"로 오인식 사례 확인). 화면 상태 판별
+(공지/투표/상세 구분, 탭 라벨 위치 찾기)에는 이 정도 정확도로 충분하지만,
+댓글 URL처럼 글자 하나까지 정확해야 하는 값은 별도 검증/필터링이 필요하다.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Sequence
+
+import win32gui
+
+try:
+    import winocr
+
+    _OCR_AVAILABLE = True
+except Exception:  # pragma: no cover - winocr 미설치 환경
+    winocr = None  # type: ignore[assignment]
+    _OCR_AVAILABLE = False
+
+# 같은 hwnd를 짧은 시간 안에 여러 번 조회하는 호출부(폴링 루프)가 많아
+# 캡처+OCR을 매번 새로 돌리지 않도록 아주 짧게만 캐시한다.
+_CACHE_TTL_SEC = 0.35
+_cache: dict[int, tuple[float, dict]] = {}
+
+
+def ocr_available() -> bool:
+    return _OCR_AVAILABLE
+
+
+@dataclass(frozen=True)
+class OcrWord:
+    text: str
+    x: float  # 화면(스크린) 절대좌표
+    y: float
+    width: float
+    height: float
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.x + self.width / 2.0, self.y + self.height / 2.0
+
+
+# 작은 글씨(댓글 URL 등)는 원본 해상도로 OCR하면 "https://"의 콜론이 빠지거나
+# "blog"가 완전히 깨지는 등 오인식이 심하다. 3배 업스케일하면 콜론·전체 구조는
+# 거의 정확해진다(2026-07-06 실측: "https//m bⅠ0다 naver" → "https://m.bloq.naver",
+# l/I처럼 여전히 헷갈리는 글자는 남지만 구조 손상은 크게 준다).
+_OCR_SCALE = 3
+
+
+def _capture_hwnd(hwnd: int):
+    from PIL import Image, ImageGrab
+
+    try:
+        rect = win32gui.GetWindowRect(hwnd)
+    except Exception:
+        return None, None
+    if rect[2] - rect[0] < 2 or rect[3] - rect[1] < 2:
+        return None, None
+    try:
+        img = ImageGrab.grab(bbox=rect)
+    except Exception:
+        return None, None
+    if _OCR_SCALE > 1:
+        img = img.resize(
+            (img.width * _OCR_SCALE, img.height * _OCR_SCALE), Image.LANCZOS
+        )
+    return img, rect
+
+
+def _raw_ocr(hwnd: int, *, lang: str = "ko") -> dict:
+    """hwnd 캡처 + OCR 원본 결과(dict) — 짧은 TTL 캐시."""
+    now = time.monotonic()
+    cached = _cache.get(hwnd)
+    if cached and now - cached[0] < _CACHE_TTL_SEC:
+        return cached[1]
+
+    empty = {"lines": [], "rect": None, "scale": _OCR_SCALE}
+    if not _OCR_AVAILABLE:
+        _cache[hwnd] = (now, empty)
+        return empty
+
+    img, rect = _capture_hwnd(hwnd)
+    if img is None or rect is None:
+        _cache[hwnd] = (now, empty)
+        return empty
+
+    try:
+        result = winocr.recognize_pil_sync(img, lang=lang)
+    except Exception:
+        _cache[hwnd] = (now, empty)
+        return empty
+
+    result = dict(result)
+    result["rect"] = rect
+    result["scale"] = _OCR_SCALE
+    _cache[hwnd] = (now, result)
+    return result
+
+
+def ocr_lines_hwnd(hwnd: int, *, lang: str = "ko") -> List[str]:
+    """hwnd 영역 OCR → 줄 단위 텍스트 (화면 상태 판별용)."""
+    data = _raw_ocr(hwnd, lang=lang)
+    out: List[str] = []
+    for line in data.get("lines") or []:
+        text = (line.get("text") or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def ocr_words_hwnd(hwnd: int, *, lang: str = "ko") -> List[OcrWord]:
+    """hwnd 영역 OCR → 단어 단위 절대좌표 포함 (탭·버튼 위치 탐색용)."""
+    data = _raw_ocr(hwnd, lang=lang)
+    rect = data.get("rect")
+    if not rect:
+        return []
+    scale = float(data.get("scale") or 1)
+    words: List[OcrWord] = []
+    for line in data.get("lines") or []:
+        for w in line.get("words") or []:
+            br = w.get("bounding_rect") or {}
+            text = (w.get("text") or "").strip()
+            if not text:
+                continue
+            words.append(
+                OcrWord(
+                    text=text,
+                    x=rect[0] + float(br.get("x", 0.0)) / scale,
+                    y=rect[1] + float(br.get("y", 0.0)) / scale,
+                    width=float(br.get("width", 0.0)) / scale,
+                    height=float(br.get("height", 0.0)) / scale,
+                )
+            )
+    return words
+
+
+def find_label_pos(
+    hwnd: int,
+    label: str,
+    *,
+    y_max_frac: Optional[float] = None,
+    lang: str = "ko",
+) -> Optional[tuple[float, float]]:
+    """hwnd 안에서 정확히 label과 일치하는 단어를 찾아 중심 좌표 반환.
+
+    y_max_frac: hwnd 상단부(예: 0.15 = 위 15%)로 탐색 범위를 좁힐 때 사용(탭 바 등).
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return None
+    y_limit: Optional[float] = None
+    if y_max_frac is not None:
+        try:
+            _l, t, _r, b = win32gui.GetWindowRect(hwnd)
+            y_limit = t + (b - t) * y_max_frac
+        except Exception:
+            y_limit = None
+    for w in words:
+        if w.text != label:
+            continue
+        if y_limit is not None and w.y > y_limit:
+            continue
+        return w.center
+    return None
+
+
+def find_phrase_pos(
+    hwnd: int,
+    phrase: str,
+    *,
+    min_ratio: float = 0.6,
+    max_words: int = 6,
+    y_tolerance: float = 10.0,
+    lang: str = "ko",
+) -> Optional[tuple[float, float]]:
+    """
+    "이전 댓글 보기"처럼 여러 단어로 이뤄진 문구를 OCR 단어들에서 찾는다.
+
+    winocr이 반환하는 단어 순서는 실제 화면상의 좌→우 순서와 다를 수 있다
+    (2026-07-06 실측: 같은 줄인데 "이전"과 "댓글 보기 71"이 배열에서 멀리
+    떨어져 나옴 — winocr의 줄 인식이 시각적 한 줄을 둘로 쪼갠 것으로 보임).
+    그래서 배열 순서로 이어붙이지 않고, y좌표가 비슷한 단어끼리 먼저 "행"으로
+    묶은 뒤 x좌표로 정렬해서 비교한다.
+    """
+    import difflib
+
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return None
+    target = re.sub(r"\s+", "", phrase)
+    if not target:
+        return None
+
+    rows: List[List[OcrWord]] = []
+    for w in sorted(words, key=lambda w: w.y):
+        for row in rows:
+            if abs(row[0].y - w.y) <= y_tolerance:
+                row.append(w)
+                break
+        else:
+            rows.append([w])
+
+    best_ratio = 0.0
+    best_box: Optional[tuple[float, float, float, float]] = None
+    for row in rows:
+        row_sorted = sorted(row, key=lambda w: w.x)
+        n = len(row_sorted)
+        for i in range(n):
+            concat = ""
+            for j in range(i, min(i + max_words, n)):
+                concat += row_sorted[j].text
+                ratio = difflib.SequenceMatcher(None, target, concat).ratio()
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    xs = [row_sorted[k].x for k in range(i, j + 1)]
+                    xe = [row_sorted[k].x + row_sorted[k].width for k in range(i, j + 1)]
+                    ys = [row_sorted[k].y for k in range(i, j + 1)]
+                    ye = [row_sorted[k].y + row_sorted[k].height for k in range(i, j + 1)]
+                    best_box = (min(xs), min(ys), max(xe), max(ye))
+
+    if best_ratio < min_ratio or best_box is None:
+        return None
+    l, t, r, b = best_box
+    return (l + r) / 2.0, (t + b) / 2.0
+
+
+def find_comment_seq_numbers(hwnd: int, *, lang: str = "ko") -> List[int]:
+    """
+    댓글 순번(단독으로 찍힌 작은 숫자, 1~4자리)을 OCR로 찾는다.
+
+    기존 AX 기반 순번 판별(chat_harvest._comment_seq_numbers)은 이 패널에서
+    항상 빈 결과만 내고 있었다 — UIA/AX로 이 패널 내용을 읽을 수 없기 때문
+    (2026-07-06 실측 확인, 톡게시판 커스텀 렌더링 문제와 동일 원인). 이 함수는
+    화면 캡처 OCR로 대체한다.
+
+    참고용 커버리지 확인에만 쓸 것 — "147명" 같은 참여자 수 등도 숫자만 있으면
+    같이 잡힐 수 있고, 순번 자체도 OCR 오독으로 틀리거나 중복/누락될 수 있다
+    (2026-07-06, 사용자 확인 — 엄격한 검증이 아니라 참고 지표로만 사용).
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    out: List[int] = []
+    for w in words:
+        t = w.text.strip()
+        if t.isdigit() and 1 <= len(t) <= 4:
+            n = int(t)
+            if 1 <= n <= 9999:
+                out.append(n)
+    return out
+
+
+def find_url_like_positions(
+    hwnd: int, *, y_tolerance: float = 10.0, lang: str = "ko"
+) -> List[tuple[float, float]]:
+    """
+    URL처럼 보이는 줄들의 대략적인 클릭 좌표 목록.
+
+    실제 URL 문자를 정확히 읽을 필요는 없다 — 클릭할 대략적 위치만 알면 되고,
+    정확한 URL은 클릭 후 열리는 브라우저 주소창에서 읽는다
+    (kakaotalk_rpa.platform.win.link_resolver 참고, 2026-07-06).
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return []
+
+    rows: List[List[OcrWord]] = []
+    for w in sorted(words, key=lambda w: w.y):
+        for row in rows:
+            if abs(row[0].y - w.y) <= y_tolerance:
+                row.append(w)
+                break
+        else:
+            rows.append([w])
+
+    markers = ("http", "naver", ".com", ".kr", "blog", "bloq", "bl0g")
+    positions: List[tuple[float, float]] = []
+    for row in rows:
+        row_sorted = sorted(row, key=lambda w: w.x)
+        concat = "".join(w.text for w in row_sorted).lower()
+        if not any(m in concat for m in markers):
+            continue
+        xs = [w.x for w in row_sorted]
+        xe = [w.x + w.width for w in row_sorted]
+        ys = [w.y for w in row_sorted]
+        ye = [w.y + w.height for w in row_sorted]
+        positions.append(((min(xs) + max(xe)) / 2.0, (min(ys) + max(ye)) / 2.0))
+    return positions
+
+
+_DATE_LINE_RE = re.compile(r"\d+\s*[월일]|오전|오후|분\s*전|시간\s*전|:\d{2}")
+
+
+def find_url_rows_with_nickname(
+    hwnd: int,
+    *,
+    y_tolerance: float = 10.0,
+    nickname_max_len: int = 14,
+    nickname_lookback: int = 3,
+    lang: str = "ko",
+) -> List[dict]:
+    """
+    URL처럼 보이는 행과, 그 위쪽에서 찾은 작성자 닉네임 후보를 함께 반환한다.
+
+    하이브리드 URL 추출(2026-07-06, 사용자 요청)에 쓰인다: 닉네임이
+    blogger_cache에 있으면 이 함수가 반환한 텍스트에서 마지막 숫자열(글 번호)만
+    뽑아 캐시된 blogId와 조합해 URL을 재구성하고(클릭 불필요), 없으면 pos를
+    클릭해 브라우저 주소창에서 정확한 URL을 확인한 뒤 캐시에 저장한다.
+
+    반환 항목: {"text": OCR 원문(공백 없이 이어붙임 — blogId 등 인접 문자열과
+    숫자가 붙어버릴 수 있어 게시글 번호 추출에는 쓰지 말 것), "words": 행의
+    개별 OCR 단어 목록(게시글 번호처럼 정확도가 중요한 값은 이 목록에서
+    "온전히 숫자로만 된 단어"를 찾아 추출할 것 — 2026-07-06 실측: 이어붙인
+    문자열에서 숫자만 뽑으면 blogId 속 숫자와 실제 게시글 번호가 합쳐지는
+    사례 확인), "pos": 클릭용 대략 좌표, "nickname": 추정 닉네임 또는 None}
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return []
+
+    rows: List[List[OcrWord]] = []
+    for w in sorted(words, key=lambda w: w.y):
+        for row in rows:
+            if abs(row[0].y - w.y) <= y_tolerance:
+                row.append(w)
+                break
+        else:
+            rows.append([w])
+    for row in rows:
+        row.sort(key=lambda w: w.x)
+    rows.sort(key=lambda row: row[0].y)
+
+    markers = ("http", "naver", ".com", ".kr", "blog", "bloq", "bl0g")
+    results: List[dict] = []
+    for idx, row in enumerate(rows):
+        concat = "".join(w.text for w in row)
+        low = concat.lower()
+        if not any(m in low for m in markers):
+            continue
+
+        xs = [w.x for w in row]
+        xe = [w.x + w.width for w in row]
+        ys = [w.y for w in row]
+        ye = [w.y + w.height for w in row]
+        pos = ((min(xs) + max(xe)) / 2.0, (min(ys) + max(ye)) / 2.0)
+
+        nickname = None
+        for back in range(idx - 1, max(-1, idx - 1 - nickname_lookback), -1):
+            cand_text = "".join(w.text for w in rows[back]).strip()
+            if not cand_text or len(cand_text) > nickname_max_len:
+                continue
+            if _DATE_LINE_RE.search(cand_text):
+                continue
+            if cand_text.isdigit():
+                continue
+            if any(m in cand_text.lower() for m in markers):
+                continue
+            nickname = cand_text
+            break
+
+        results.append(
+            {
+                "text": concat,
+                "words": [w.text for w in row],
+                "pos": pos,
+                "nickname": nickname,
+            }
+        )
+    return results
+
+
+def find_vote_tab_pos_by_interpolation(
+    hwnd: int, *, y_max_frac: float = 0.15, lang: str = "ko"
+) -> Optional[tuple[float, float]]:
+    """
+    탭 바 "공지·일정·투표·퀴즈"에서 "투표" 글자가 작아서 OCR이 깨뜨리는 경우가
+    있다(2026-07-06 실측: "투표"가 알 수 없는 한 글자로 뭉개짐, "공지"·"퀴즈"는
+    정상 인식). 양 끝 "공지"(1번째)·"퀴즈"(4번째)를 찾아 4등분 위치로 "투표"
+    (3번째) 좌표를 보간한다.
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return None
+    y_limit: Optional[float] = None
+    try:
+        _l, t, _r, b = win32gui.GetWindowRect(hwnd)
+        y_limit = t + (b - t) * y_max_frac
+    except Exception:
+        y_limit = None
+
+    notice = None
+    quiz = None
+    for w in words:
+        if y_limit is not None and w.y > y_limit:
+            continue
+        if w.text == "공지" and notice is None:
+            notice = w
+        elif w.text == "퀴즈" and quiz is None:
+            quiz = w
+    if not notice or not quiz:
+        return None
+    nx, ny = notice.center
+    qx, qy = quiz.center
+    if qx <= nx:
+        return None
+    vx = nx + (qx - nx) * (2.0 / 3.0)
+    vy = (ny + qy) / 2.0
+    return vx, vy
+
+
+def invalidate(hwnd: Optional[int] = None) -> None:
+    """캐시 무효화 (클릭 등으로 화면이 바뀐 직후 강제 재캡처하고 싶을 때)."""
+    if hwnd is None:
+        _cache.clear()
+    else:
+        _cache.pop(hwnd, None)

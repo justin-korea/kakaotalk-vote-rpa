@@ -3,13 +3,41 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
 
 DEFAULT_REGISTRY = Path("rooms.json")
+_VOTE_MM_DD = re.compile(r"^(\d{1,2})\s*/\s*(\d{1,2})$")
+_TARGET_TODAY = frozenset({"today", "오늘", "today()"})
+
+
+def _parse_mm_dd(text: str, *, today: Optional[date] = None) -> Optional[date]:
+    today = today or date.today()
+    m = _VOTE_MM_DD.match((text or "").strip())
+    if not m:
+        return None
+    month, day = int(m.group(1)), int(m.group(2))
+    year = today.year
+    try:
+        d = date(year, month, day)
+    except ValueError:
+        return None
+    if (d - today).days > 60:
+        try:
+            d = date(year - 1, month, day)
+        except ValueError:
+            return None
+    return d
+
+
+def infer_vote_list_top_date(*, today: Optional[date] = None) -> date:
+    """투표 목록 맨 위 행 날짜 추정 (포방: 보통 내일 일정 투표가 최상단)."""
+    today = today or date.today()
+    return today + timedelta(days=1)
 
 
 @dataclass
@@ -18,21 +46,63 @@ class VoteSettings:
 
     - title_patterns 비어 있으면: 최근 투표 1개만
     - title_patterns 있으면: 패턴 매칭 투표 중 최근 count개
+    - row_index (Windows): 목록 텍스트 미노출 시 N번째 행 클릭 (0=맨 위)
+    - target_date (Windows): "07/06" 또는 "today"/"오늘" — 맨 위 날짜 대비 행 자동 계산
+    - list_anchor_date (Windows): 맨 위 투표 날짜 수동 지정 (미지정 시 내일 날짜 추정)
     """
 
     count: int = 1
     title_patterns: List[str] = field(default_factory=list)
+    row_index: int = 0
+    target_date: Optional[str] = None
+    list_anchor_date: Optional[str] = None
 
     def effective_count(self) -> int:
         if not self.title_patterns:
             return 1
         return max(1, int(self.count or 1))
 
+    def _resolved_target_date(self, *, today: Optional[date] = None) -> Optional[date]:
+        today = today or date.today()
+        if self.target_date:
+            raw = self.target_date.strip().lower()
+            if raw in _TARGET_TODAY:
+                return today
+            return _parse_mm_dd(self.target_date, today=today)
+        for p in self.title_patterns:
+            if _VOTE_MM_DD.match(p.strip()):
+                return _parse_mm_dd(p, today=today)
+        return None
+
+    def effective_row_index(self, *, today: Optional[date] = None) -> int:
+        target = self._resolved_target_date(today=today)
+        if target is not None:
+            anchor_raw = self.list_anchor_date
+            anchor = _parse_mm_dd(anchor_raw, today=today) if anchor_raw else None
+            if anchor is None:
+                anchor = infer_vote_list_top_date(today=today)
+            return max(0, (anchor - target).days)
+        return max(0, int(self.row_index or 0))
+
+    def target_date_labels(self, *, today: Optional[date] = None) -> tuple[str, ...]:
+        """제목 문자열 매칭용 MM/DD 라벨."""
+        target = self._resolved_target_date(today=today)
+        if target is None:
+            return ()
+        return (f"{target.month:02d}/{target.day:02d}", f"{target.month}/{target.day}")
+
     def to_dict(self) -> dict:
-        return {
+        out = {
             "count": self.effective_count(),
             "title_patterns": list(self.title_patterns),
         }
+        if self.row_index:
+            out["row_index"] = max(0, int(self.row_index))
+        if self.target_date:
+            out["target_date"] = self.target_date
+        if self.list_anchor_date:
+            out["list_anchor_date"] = self.list_anchor_date
+        return out
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "VoteSettings":
@@ -43,9 +113,22 @@ class VoteSettings:
             patterns = [patterns] if patterns.strip() else []
         patterns = [str(p).strip() for p in patterns if str(p).strip()]
         count = int(data.get("count") or 1)
+        row_index = int(data.get("row_index") or 0)
+        target_date = data.get("target_date")
+        list_anchor_date = data.get("list_anchor_date")
+        if target_date:
+            target_date = str(target_date).strip() or None
+        if list_anchor_date:
+            list_anchor_date = str(list_anchor_date).strip() or None
         if not patterns:
             count = 1
-        return cls(count=max(1, count), title_patterns=patterns)
+        return cls(
+            count=max(1, count),
+            title_patterns=patterns,
+            row_index=max(0, row_index),
+            target_date=target_date,
+            list_anchor_date=list_anchor_date,
+        )
 
 
 @dataclass

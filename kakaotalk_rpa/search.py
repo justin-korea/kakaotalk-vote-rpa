@@ -16,6 +16,7 @@ from kakaotalk_rpa.ax import (
     _read_value,
     activate_app,
     app_root,
+    click,
     click_at,
     element_center,
     fill_kakaotalk_search,
@@ -24,6 +25,8 @@ from kakaotalk_rpa.ax import (
     get_value,
     iter_subtree,
     locate_search_ui,
+    move_mouse,
+    press_shortcut,
     read_node,
 )
 
@@ -82,6 +85,15 @@ def _load_ui(pid: int, *, refresh: bool = False) -> SearchUIElements:
 
 
 def _ensure_chat_tab(root: Any) -> None:
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() == "win":
+        from kakaotalk_rpa.platform.win.win32_ui import ensure_chat_tab
+        from kakaotalk_rpa.ax import find_kakaotalk_pid
+
+        ensure_chat_tab(find_kakaotalk_pid())
+        return
+
     btn = find_element(root, role="AXButton", identifier="chatrooms", max_depth=6)
     if not btn:
         return
@@ -214,6 +226,28 @@ def _collect_matches_from_chat_list(
     """
     min_y = _search_min_y(search_field)
     root = app_root(pid)
+
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() == "win":
+        from kakaotalk_rpa.platform.win.win32_ui import find_rooms_matching
+        from kakaotalk_rpa.platform.win.ax import HwndElement
+
+        scored: List[tuple[int, SearchMatch]] = []
+        for hwnd, label in find_rooms_matching(pid, query):
+            row_el = HwndElement(
+                hwnd=hwnd, _label=label, _role="AXStaticText", _value=label
+            )
+            score = _match_score(label, query)
+            if score > 0:
+                m = SearchMatch(label=label, element=row_el)
+                if with_ids:
+                    m = _enrich_match_ids(m, row_el)
+                scored.append((score, m))
+        if scored:
+            scored.sort(key=lambda item: (-item[0], abs(len(item[1].label) - len(query))))
+            return [m for _, m in scored]
+
     seen: set[str] = set()
     scored: List[tuple[int, SearchMatch]] = []
     stack: List[tuple[Any, int]] = [(root, 0)]
@@ -439,8 +473,27 @@ def open_room_by_search(
     center = element_center(row)
     if not center:
         raise AccessibilityError("검색 결과 클릭 좌표를 계산하지 못했습니다.")
-    click_at(center[0], center[1])
-    time.sleep(AFTER_CLICK_SEC)
+    
+    # 방법 1: AXPress (Accessibility API 클릭)
+    try:
+        from kakaotalk_rpa.ax import click
+        method = click(row)
+        print(f"[검색결과클릭] AXPress ({method})")
+        time.sleep(AFTER_CLICK_SEC)
+    except Exception as e1:
+        # 방법 2: 마우스 클릭 + Enter 키
+        try:
+            move_mouse(center[0], center[1])
+            time.sleep(0.1)
+            from kakaotalk_rpa.platform.keys import KEY_RETURN
+            press_shortcut(KEY_RETURN)
+            print(f"[검색결과클릭] 마우스이동+Enter")
+            time.sleep(AFTER_CLICK_SEC * 2)
+        except Exception as e2:
+            # 방법 3: 단순 마우스 클릭
+            click_at(center[0], center[1])
+            print(f"[검색결과클릭] 마우스클릭만")
+            time.sleep(AFTER_CLICK_SEC)
 
     title = find_chat_window_title(pid, expected_name or query)
     return OpenRoomResult(
@@ -455,6 +508,19 @@ def open_room_by_search(
 
 
 def list_chat_windows(pid: int) -> List[str]:
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() == "win":
+        import win32gui
+
+        from kakaotalk_rpa.platform.win.win32_ui import iter_win32_room_labels
+
+        titles: List[str] = []
+        for hwnd, text in iter_win32_room_labels(pid):
+            if win32gui.GetClassName(hwnd) == "EVA_Window_Dblclk":
+                titles.append(text)
+        return titles
+
     titles: List[str] = []
     for ch in (_ax_get(app_root(pid), "AXChildren") or []):
         node = read_node(ch)
