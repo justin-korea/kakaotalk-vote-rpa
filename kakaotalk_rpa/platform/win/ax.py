@@ -426,6 +426,76 @@ def find_kakaotalk_pid(app_name: str = "KakaoTalk") -> int:
     )
 
 
+# 흔한 설치 경로 — Chrome 실행 파일을 찾는 link_resolver._find_browser_exe와
+# 같은 패턴(고정 경로 → App Paths 레지스트리 순).
+_KAKAOTALK_EXE_CANDIDATES = (
+    r"%LOCALAPPDATA%\Kakao\KakaoTalk\KakaoTalk.exe",
+    r"C:\Program Files (x86)\Kakao\KakaoTalk\KakaoTalk.exe",
+    r"C:\Program Files\Kakao\KakaoTalk\KakaoTalk.exe",
+)
+
+
+def _find_kakaotalk_exe() -> Optional[str]:
+    import os
+
+    for path in _KAKAOTALK_EXE_CANDIDATES:
+        expanded = os.path.expandvars(path)
+        if os.path.isfile(expanded):
+            return expanded
+    try:
+        import winreg
+
+        key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\KakaoTalk.exe"
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root, key_path) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+                    if value and os.path.isfile(value):
+                        return value
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def restart_kakaotalk(*, wait_sec: float = 25.0) -> int:
+    """
+    카카오톡이 응답하지 않을 때(2026-07-07 사용자 요청 — PID/UI 루트를 계속
+    못 찾는 상황이 반복되면 자동으로 재시작) 강제 종료 후 다시 실행하고, 뜬
+    뒤의 새 PID를 반환한다.
+
+    실행 파일을 못 찾거나 재시작 후에도 창이 안 뜨면 AccessibilityError.
+    """
+    import subprocess
+
+    exe = _find_kakaotalk_exe()
+    if not exe:
+        raise AccessibilityError(
+            "카카오톡 실행 파일을 찾지 못해 자동 재시작할 수 없습니다 — 직접 실행해 주세요."
+        )
+
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "KakaoTalk.exe"],
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception:
+        pass
+    time.sleep(2.0)
+
+    subprocess.Popen([exe], shell=False)
+
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        try:
+            return find_kakaotalk_pid()
+        except AccessibilityError:
+            time.sleep(1.0)
+    raise AccessibilityError("카카오톡을 재시작했지만 창을 찾지 못했습니다.")
+
+
 def activate_app(pid: int) -> None:
     try:
         import win32gui

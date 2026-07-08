@@ -49,6 +49,12 @@ class VoteSettings:
     - row_index (Windows): 목록 텍스트 미노출 시 N번째 행 클릭 (0=맨 위)
     - target_date (Windows): "07/06" 또는 "today"/"오늘" — 맨 위 날짜 대비 행 자동 계산
     - list_anchor_date (Windows): 맨 위 투표 날짜 수동 지정 (미지정 시 내일 날짜 추정)
+    - end_times (수동 모드, 2026-07-07 사용자 요청): title_patterns와 같은 순서로
+      투표 카드별 종료시간("HH:MM", 24시간제, 오늘 날짜 기준). 종료시간 전에는
+      몇 번 다시 추출해도 "완료"로 스킵하지 않고 이전 결과에 새로 찾은 URL만
+      이어붙인다 — 종료시간이 지난 뒤 추출을 완료하면 그때부터 "투표완료"로
+      기록하고 그 다음부터는 건너뛴다. 비워두면(기존 방식) 기존과 동일하게
+      한 번 성공하면 바로 완료로 취급한다.
     """
 
     count: int = 1
@@ -56,6 +62,7 @@ class VoteSettings:
     row_index: int = 0
     target_date: Optional[str] = None
     list_anchor_date: Optional[str] = None
+    end_times: List[str] = field(default_factory=list)
 
     def effective_count(self) -> int:
         if not self.title_patterns:
@@ -102,6 +109,8 @@ class VoteSettings:
             out["target_date"] = self.target_date
         if self.list_anchor_date:
             out["list_anchor_date"] = self.list_anchor_date
+        if self.end_times:
+            out["end_times"] = list(self.end_times)
         return out
 
     @classmethod
@@ -116,6 +125,10 @@ class VoteSettings:
         row_index = int(data.get("row_index") or 0)
         target_date = data.get("target_date")
         list_anchor_date = data.get("list_anchor_date")
+        end_times = data.get("end_times") or []
+        if isinstance(end_times, str):
+            end_times = [end_times] if end_times.strip() else []
+        end_times = [str(t).strip() for t in end_times if str(t).strip()]
         if target_date:
             target_date = str(target_date).strip() or None
         if list_anchor_date:
@@ -128,6 +141,7 @@ class VoteSettings:
             row_index=max(0, row_index),
             target_date=target_date,
             list_anchor_date=list_anchor_date,
+            end_times=end_times,
         )
 
 

@@ -13,10 +13,13 @@ URL_PATTERN = re.compile(
 )
 
 TRAILING_PUNCT = re.compile(r"[.,;:!?)>\]]+$")
+# URL 뒤에 조사 등 한글이 공백 없이 바로 붙는 경우(예: "https://a.com에서") 제거
+TRAILING_HANGUL = re.compile(r"[가-힣]+$")
 
 
 def normalize_url(raw: str) -> str:
     url = raw.strip()
+    url = TRAILING_HANGUL.sub("", url)
     url = TRAILING_PUNCT.sub("", url)
     if url.lower().startswith("www."):
         url = "https://" + url

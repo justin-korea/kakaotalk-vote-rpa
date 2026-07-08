@@ -30,8 +30,17 @@ except Exception:  # pragma: no cover - winocr 미설치 환경
 
 # 같은 hwnd를 짧은 시간 안에 여러 번 조회하는 호출부(폴링 루프)가 많아
 # 캡처+OCR을 매번 새로 돌리지 않도록 아주 짧게만 캐시한다.
+# 키는 (hwnd, lang) — hwnd만으로 캐시하면, 같은 창을 서로 다른 lang으로
+# 부르는 호출부(예: URL 추출은 "en", 화면 상태 판별은 "ko")가 0.35초 안에
+# 겹칠 때 엉뚱한 언어로 인식한 결과를 그대로 돌려받는 사고가 날 수 있다
+# (2026-07-08, URL 추출 lang="en" 전환을 준비하며 발견).
 _CACHE_TTL_SEC = 0.35
-_cache: dict[int, tuple[float, dict]] = {}
+_cache: dict[tuple[int, str], tuple[float, dict]] = {}
+
+# "댓글"의 흔한 OCR 오인식 변형(2026-07-06 "닷글", 2026-07-07 "덧글" 실측
+# 확인) — "이전 댓글 보기" 버튼을 못 찾는 사고가 반복돼(전체 로드가 0회
+# 클릭으로 끝나버림) 인식률을 높이기 위해 알려진 변형을 전부 인정한다.
+COMMENT_WORD_VARIANTS = ("댓글", "덧글", "닷글", "댔글")
 
 
 def ocr_available() -> bool:
@@ -80,31 +89,32 @@ def _capture_hwnd(hwnd: int):
 
 def _raw_ocr(hwnd: int, *, lang: str = "ko") -> dict:
     """hwnd 캡처 + OCR 원본 결과(dict) — 짧은 TTL 캐시."""
+    key = (hwnd, lang)
     now = time.monotonic()
-    cached = _cache.get(hwnd)
+    cached = _cache.get(key)
     if cached and now - cached[0] < _CACHE_TTL_SEC:
         return cached[1]
 
     empty = {"lines": [], "rect": None, "scale": _OCR_SCALE}
     if not _OCR_AVAILABLE:
-        _cache[hwnd] = (now, empty)
+        _cache[key] = (now, empty)
         return empty
 
     img, rect = _capture_hwnd(hwnd)
     if img is None or rect is None:
-        _cache[hwnd] = (now, empty)
+        _cache[key] = (now, empty)
         return empty
 
     try:
         result = winocr.recognize_pil_sync(img, lang=lang)
     except Exception:
-        _cache[hwnd] = (now, empty)
+        _cache[key] = (now, empty)
         return empty
 
     result = dict(result)
     result["rect"] = rect
     result["scale"] = _OCR_SCALE
-    _cache[hwnd] = (now, result)
+    _cache[key] = (now, result)
     return result
 
 
@@ -235,6 +245,82 @@ def find_phrase_pos(
     return (l + r) / 2.0, (t + b) / 2.0
 
 
+def find_prev_comment_button_pos(
+    hwnd: int, *, y_tolerance: float = 14.0, lang: str = "ko"
+) -> Optional[tuple[tuple[float, float], Optional[int]]]:
+    """
+    "이전 댓글 보기 NN" 버튼의 좌표와 남은 개수(NN)를 함께 찾는다.
+
+    find_phrase_pos처럼 문구 전체를 퍼지 매칭하면, winocr이 시각적으로 한
+    줄인 텍스트를 두 조각으로 쪼개는 경우(2026-07-06 실측: "이전"과 "댓글
+    보기 71"이 별도 줄로 인식됨) 부분 매칭만 되어 클릭 좌표가 어긋날 수
+    있다. 이 버튼은 "댓글"·"보기"라는 비교적 특이한 단어가 함께 나타나는 게
+    특징이라, 전체 문구 매칭보다 "같은 줄(또는 인접 두 줄)에 댓글과 보기가
+    함께 있는지"로 판별하는 편이 더 안정적이다. 같은 줄의 끝에 있는 순수
+    숫자를 "남은 댓글 수"로 함께 반환해, 호출부가 버튼을 놓쳤을 때와 정말
+    다 로드된 때를 구분할 수 있게 한다.
+    """
+    words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words:
+        return None
+
+    rows: List[List[OcrWord]] = []
+    for w in sorted(words, key=lambda w: w.y):
+        for row in rows:
+            if abs(row[0].y - w.y) <= y_tolerance:
+                row.append(w)
+                break
+        else:
+            rows.append([w])
+    for row in rows:
+        row.sort(key=lambda w: w.x)
+    rows.sort(key=lambda row: row[0].y)
+
+    # winocr이 한 줄을 두 개로 쪼갤 수 있어(실측 확인), 인접한 두 행을 합친
+    # 것도 후보로 같이 검사한다.
+    candidates: List[List[OcrWord]] = list(rows)
+    for i in range(len(rows) - 1):
+        candidates.append(sorted(rows[i] + rows[i + 1], key=lambda w: (w.y, w.x)))
+
+    def _box(row: List[OcrWord]) -> tuple[tuple[float, float], Optional[int]]:
+        # 클릭 좌표는 "댓글"·"보기" 단어 자체의 중심으로 잡는다 — 행 전체
+        # 바운딩박스 중심을 쓰면, winocr이 옆의 다른 텍스트까지 같은 행으로
+        # 묶었을 때 중심이 엉뚱한 곳(버튼 위/옆)으로 밀릴 수 있다(2026-07-07
+        # 사용자 관찰: 남은 개수가 적을 때 버튼 윗부분을 클릭해 실패).
+        anchor = [
+            w for w in row
+            if any(v in w.text for v in COMMENT_WORD_VARIANTS) or "보기" in w.text
+        ]
+        target = anchor or row
+        xs = [w.x for w in target]
+        xe = [w.x + w.width for w in target]
+        ys = [w.y for w in target]
+        ye = [w.y + w.height for w in target]
+        pos = ((min(xs) + max(xe)) / 2.0, (min(ys) + max(ye)) / 2.0)
+        count = None
+        for t in reversed([w.text for w in row]):
+            if t.isdigit():
+                count = int(t)
+                break
+        return pos, count
+
+    def _has_comment_word(joined: str) -> bool:
+        return any(v in joined for v in COMMENT_WORD_VARIANTS)
+
+    # 1순위: "이전"까지 함께 있는 행 — 진짜 '이전 댓글 보기' 버튼일 확률이
+    # 가장 높다(다른 곳의 "댓글"/"보기" 조합 오탐 방지).
+    for row in candidates:
+        joined = "".join(w.text for w in row)
+        if "이전" in joined and _has_comment_word(joined) and "보기" in joined:
+            return _box(row)
+    # 2순위: "댓글"+"보기"만 있는 행(OCR이 "이전"을 놓친 경우).
+    for row in candidates:
+        joined = "".join(w.text for w in row)
+        if _has_comment_word(joined) and "보기" in joined:
+            return _box(row)
+    return None
+
+
 def find_comment_seq_numbers(hwnd: int, *, lang: str = "ko") -> List[int]:
     """
     댓글 순번(단독으로 찍힌 작은 숫자, 1~4자리)을 OCR로 찾는다.
@@ -297,33 +383,44 @@ def find_url_like_positions(
     return positions
 
 
-_DATE_LINE_RE = re.compile(r"\d+\s*[월일]|오전|오후|분\s*전|시간\s*전|:\d{2}")
-
-
-def find_url_rows_with_nickname(
+def find_url_rows(
     hwnd: int,
     *,
     y_tolerance: float = 10.0,
-    nickname_max_len: int = 14,
-    nickname_lookback: int = 3,
-    lang: str = "ko",
+    lang: str = "en",
 ) -> List[dict]:
     """
-    URL처럼 보이는 행과, 그 위쪽에서 찾은 작성자 닉네임 후보를 함께 반환한다.
+    URL처럼 보이는 행을 반환한다.
 
-    하이브리드 URL 추출(2026-07-06, 사용자 요청)에 쓰인다: 닉네임이
+    하이브리드 URL 추출(2026-07-06, 사용자 요청)에 쓰인다: blog_id가
     blogger_cache에 있으면 이 함수가 반환한 텍스트에서 마지막 숫자열(글 번호)만
     뽑아 캐시된 blogId와 조합해 URL을 재구성하고(클릭 불필요), 없으면 pos를
     클릭해 브라우저 주소창에서 정확한 URL을 확인한 뒤 캐시에 저장한다.
+
+    (예전에는 URL 행 바로 위쪽 텍스트를 "작성자 닉네임"으로 추정해 함께
+    반환했으나, 실제로는 그 자리가 보통 다른 사람이 쓴 앞 댓글의 마지막
+    줄이라 "이 URL을 쓴 사람의 닉네임"과 무관했다(2026-07-08 사용자 지적).
+    캐시 매칭에도 원래 쓰이지 않았고(닉네임은 OCR마다 표기가 달라 신뢰 불가
+    — 2026-07-07 사용자 정정) 로그에서 혼동만 유발해 완전히 제거함.)
+
+    기본 lang을 "ko"가 아니라 "en"으로 쓴다(2026-07-08 사용자 제안) — URL은
+    영문/숫자뿐인데, 한국어 인식 모델로 읽으면 애매한 글자를 한글/한자 쪽으로
+    스냅해버리는 경향이 있다("ver.com"이 "貳이TI"처럼 깨지는 사례 다수
+    확인). 다만 이 컴퓨터에 영어 OCR 언어팩이 없거나 특정 프레임에서 "en"이
+    통째로 실패하면(결과 0건) 전부 놓치는 것보다는, 그 경우에 한해 "ko"로
+    한 번 더 시도하는 안전망을 둔다(정상적으로 "en"이 되는 동안에는 추가
+    OCR 호출이 없어 비용이 늘지 않음).
 
     반환 항목: {"text": OCR 원문(공백 없이 이어붙임 — blogId 등 인접 문자열과
     숫자가 붙어버릴 수 있어 게시글 번호 추출에는 쓰지 말 것), "words": 행의
     개별 OCR 단어 목록(게시글 번호처럼 정확도가 중요한 값은 이 목록에서
     "온전히 숫자로만 된 단어"를 찾아 추출할 것 — 2026-07-06 실측: 이어붙인
     문자열에서 숫자만 뽑으면 blogId 속 숫자와 실제 게시글 번호가 합쳐지는
-    사례 확인), "pos": 클릭용 대략 좌표, "nickname": 추정 닉네임 또는 None}
+    사례 확인), "pos": 클릭용 대략 좌표}
     """
     words = ocr_words_hwnd(hwnd, lang=lang)
+    if not words and lang != "ko":
+        words = ocr_words_hwnd(hwnd, lang="ko")
     if not words:
         return []
 
@@ -341,7 +438,7 @@ def find_url_rows_with_nickname(
 
     markers = ("http", "naver", ".com", ".kr", "blog", "bloq", "bl0g")
     results: List[dict] = []
-    for idx, row in enumerate(rows):
+    for row in rows:
         concat = "".join(w.text for w in row)
         low = concat.lower()
         if not any(m in low for m in markers):
@@ -353,26 +450,11 @@ def find_url_rows_with_nickname(
         ye = [w.y + w.height for w in row]
         pos = ((min(xs) + max(xe)) / 2.0, (min(ys) + max(ye)) / 2.0)
 
-        nickname = None
-        for back in range(idx - 1, max(-1, idx - 1 - nickname_lookback), -1):
-            cand_text = "".join(w.text for w in rows[back]).strip()
-            if not cand_text or len(cand_text) > nickname_max_len:
-                continue
-            if _DATE_LINE_RE.search(cand_text):
-                continue
-            if cand_text.isdigit():
-                continue
-            if any(m in cand_text.lower() for m in markers):
-                continue
-            nickname = cand_text
-            break
-
         results.append(
             {
                 "text": concat,
                 "words": [w.text for w in row],
                 "pos": pos,
-                "nickname": nickname,
             }
         )
     return results
@@ -422,4 +504,6 @@ def invalidate(hwnd: Optional[int] = None) -> None:
     if hwnd is None:
         _cache.clear()
     else:
-        _cache.pop(hwnd, None)
+        # 캐시 키가 (hwnd, lang)이라 이 hwnd로 찍힌 모든 lang을 다 지운다.
+        for key in [k for k in _cache if k[0] == hwnd]:
+            _cache.pop(key, None)

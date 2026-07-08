@@ -1023,8 +1023,13 @@ def open_room_via_chat_filter(pid: int, room_name: str) -> str:
     1) UIA 방 이름 좌표  2) Win32 퍼지 HWND  3) ↓+Enter  4) 보정 좌표 더블클릭
     """
     from kakaotalk_rpa.ax import activate_app, click_at, element_center
+    from kakaotalk_rpa.console import trace
     from kakaotalk_rpa.platform.win.ax import HwndElement
-    from kakaotalk_rpa.search import _input_query_for_search, find_chat_window_title
+    from kakaotalk_rpa.search import (
+        _input_query_for_search,
+        find_chat_window_title,
+        list_chat_windows,
+    )
 
     activate_app(pid)
     input_q = _input_query_for_search(room_name)
@@ -1048,6 +1053,9 @@ def open_room_via_chat_filter(pid: int, room_name: str) -> str:
             time.sleep(0.5)
             if find_chat_window_title(pid, matched) or find_chat_window_title(pid, q):
                 return _opened(matched)
+            trace(f"방찾기_1단계_UIA좌표 매칭={matched!r} 클릭 후 제목검증 실패 (q={q!r})")
+        else:
+            trace(f"방찾기_1단계_UIA좌표 후보 없음 (q={q!r})")
 
     for q in queries:
         hwnd_match = find_best_room_hwnd(pid, q)
@@ -1062,6 +1070,9 @@ def open_room_via_chat_filter(pid: int, room_name: str) -> str:
                 time.sleep(0.5)
                 if find_chat_window_title(pid, matched) or find_chat_window_title(pid, q):
                     return _opened(matched)
+                trace(f"방찾기_2단계_Win32hwnd 매칭={matched!r} 클릭 후 제목검증 실패 (q={q!r})")
+        else:
+            trace(f"방찾기_2단계_Win32hwnd 후보 없음 (q={q!r})")
 
     if _filtered_list_shows_target(pid, queries):
         _activate_filtered_list_row()
@@ -1070,6 +1081,9 @@ def open_room_via_chat_filter(pid: int, room_name: str) -> str:
             title = find_chat_window_title(pid, q)
             if title:
                 return _opened(title)
+        trace(f"방찾기_3단계_방향키+Enter 목록엔 있었으나 열기 후 제목검증 실패 (queries={queries!r})")
+    else:
+        trace(f"방찾기_3단계_필터목록에서 대상 미발견 (queries={queries!r})")
 
     cx, cy = first_filtered_room_click_point(pid, field)
     click_at(cx, cy, clicks=2)
@@ -1078,4 +1092,10 @@ def open_room_via_chat_filter(pid: int, room_name: str) -> str:
         title = find_chat_window_title(pid, q)
         if title:
             return _opened(title)
-    return _opened(room_name.strip())
+
+    open_titles = list_chat_windows(pid)
+    trace(
+        f"방찾기_4단계_보정좌표 더블클릭 후에도 제목검증 실패 — "
+        f"현재 열린 채팅창 제목들={open_titles!r}"
+    )
+    raise AccessibilityError(f"채팅방을 찾지 못했습니다(이름 검증 실패): {room_name!r}")

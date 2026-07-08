@@ -1,112 +1,60 @@
 {
   "rooms": [
     {
-      "name": "🌿블로그, 클립 1포방🌿",
-      "votes": {
-        "count": 1,
-        "title_patterns": [
-          "공감&투표"
-        ],
-        "target_date": "today"
-      },
-      "verified": true,
-      "matched_label": "🌿블로그, 클립 1포방🌿",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:36:37.926206+00:00"
+       "name": "🌿블로그, 클립 1포방🌿",
+      "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today", "end_times": "14:00" }
     },
     {
       "name": "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요",
+      "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today", "end_times": "14:00" }
+    },
+    {
+      "name": "🐳블로그,티스토리 3포방🐬공감,  좋아요",
+      "votes": { "count": 1, "title_patterns": ["참여&투표"], "target_date": "today", "end_times": "14:00" }
+    },
+    {
+      "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
       "votes": {
-        "count": 1,
+        "count": 3,
         "title_patterns": [
-          "공감&투표"
+          "참여 1* 공감+2분", "참여 2* 공감+2분", "참여 3* 공감+2분"
         ],
-        "target_date": "today"
-      },
-      "verified": true,
-      "matched_label": "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:17.680944+00:00"
+        "target_date": "today",
+        "end_times": ["15:00", "15:00", "15:00"]
+      }
     },
     {
       "name": "💟 공감 좋아요 댓글 네이버 블로그 클립 티스 품앗이",
       "votes": {
-        "count": 1,
+        "count": 2,
         "title_patterns": [
-          "공감1"
+          "공감1", "공감2"
         ],
-        "target_date": "today"
-      },
-      "verified": true,
-      "matched_label": "💟 공감 좋아요 댓글 네이버 블로그 클립 티스 품앗이",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:38.087565+00:00"
+        "target_date": "today",
+        "end_times": ["17:00", "17:00"]
+      }
     },
     {
-      "name": "💟 공감 좋아요 댓글 네이버 블로그 클립 티스 품앗이",
+      "name": "클립, 네이버 블로그 포스팅 하트만 댓글x",
       "votes": {
         "count": 1,
         "title_patterns": [
-          "공감2"
+          "하트만 링크는 최대 2개"
         ],
-        "target_date": "today"
-      },
-      "verified": true,
-      "matched_label": "💟 공감 좋아요 댓글 네이버 블로그 클립 티스 품앗이",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:38.087565+00:00"
+        "target_date": "today",
+        "end_times": "21:00"
+      }
     },
     {
-      "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
+      "name": "네이버 블로그 짧은 저녁타임 공감 1포",
       "votes": {
         "count": 1,
         "title_patterns": [
-          "참여 1★ 공감+2분체류"
-        ]
-      },
-      "verified": true,
-      "matched_label": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:48.137046+00:00"
-    },
-    {
-      "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "votes": {
-        "count": 1,
-        "title_patterns": [
-          "참여 1★ 공감+2분체류"
-        ]
-      },
-      "verified": true,
-      "matched_label": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:48.137046+00:00"
-    },
-    {
-      "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "votes": {
-        "count": 1,
-        "title_patterns": [
-          "참여 2★ 공감+2분체류"
-        ]
-      },
-      "verified": true,
-      "matched_label": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:48.137046+00:00"
-    },
-    {
-      "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "votes": {
-        "count": 1,
-        "title_patterns": [
-          "참여 3★ 공감+2분체류"
-        ]
-      },
-      "verified": true,
-      "matched_label": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:31:48.137046+00:00"
+          "블로그 포스팅, 클립, 티스"
+        ],
+        "target_date": "today",
+        "end_times": "21:00"
+      }
     }
   ]
 }

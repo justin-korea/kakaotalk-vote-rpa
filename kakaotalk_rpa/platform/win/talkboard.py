@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
+import json
 import re
 import time
+from pathlib import Path
 from typing import Optional, Sequence
 
 import win32gui
@@ -12,6 +15,13 @@ from kakaotalk_rpa.platform.win.ax import HwndElement
 from kakaotalk_rpa.platform.win.win32_ui import _get_text, _process_hwnds
 
 MENU_MARKERS = ("채팅방 URL 복사", "채팅방 서랍", "톡게시판", "채팅방 설정")
+
+# 내부 윈도우 클래스 이름 — 실제 화면 내용이 아니라 Win32 자식 창 순회
+# (`_child_texts`)가 클래스명을 텍스트처럼 주워오는 경우가 있다(2026-07-08
+# 실사용자 로그로 확인: 수동 모드에서 상세 화면이 뻔히 보이는데도 이
+# 문자열들 + 댓글창 placeholder + 방 이름 4개만 잡혀 "충분한 텍스트를
+# 찾았다"고 오판, OCR 폴백을 안 타서 실제 내용을 하나도 못 읽음).
+_WINDOW_CLASS_MARKERS = ("MoimFeedView", "MoimContentWnd", "MoimPostWnd")
 
 _VOTE_TITLE_SKIP = frozenset(
     {
@@ -38,7 +48,33 @@ _VOTE_LIST_MARKERS = (
     "종료된 투표",
     "공개투표로 확인",
 )
-_VOTE_DATE_IN_TITLE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
+# 날짜 표기가 "07/06"처럼 슬래시 형태인 방이 대부분이었지만, count>1(투표
+# 카드 여러 개) 방 중에는 "7월 7일"처럼 한글 표기를 쓰는 경우가 있다
+# (2026-07-07 실사용자 로그로 확인 — 이슈 70에서 `is_vote_list_title`은
+# 두 표기를 다 인정하도록 고쳤지만, 정작 날짜 "값"을 뽑아내는 이 정규식은
+# 슬래시 전용으로 남아 있어 "7월 7일" 방은 카드는 찾아도 날짜 검증
+# (`detail_matches_target_date`)이 항상 실패하는 갭이 있었다). 두 표기
+# 모두 인정 — 그룹 1·2는 슬래시 형태, 3·4는 한글 표기 형태.
+_VOTE_DATE_IN_TITLE = re.compile(
+    r"(\d{1,2})\s*/\s*(\d{1,2})|(\d{1,2})\s*월\s*(\d{1,2})\s*일"
+)
+
+
+def _vote_date_from_match(m: "re.Match[str]") -> tuple[int, int]:
+    if m.group(1) is not None:
+        return int(m.group(1)), int(m.group(2))
+    return int(m.group(3)), int(m.group(4))
+# 톡게시판 네트워크 오류 알림 — 실측 스크린샷으로 정확한 문구 확인(2026-07-06):
+# "네트워크 연결상태를 확인하거나 잠시 후 다시 시도해 주세요. (504)"
+_NETWORK_ERROR_MARKERS = (
+    "네트워크 연결상태",
+    "네트워크 연결",
+    "네트워크 상태",
+    "일시적인 오류",
+    "다시 시도해",
+    "불러올 수 없",
+    "잠시 후 다시",
+)
 # 목록 행 구분 (사용자 실측): 댓글 수 → 공지, 참여상태 → 투표
 _COMMENT_COUNT_RE = re.compile(r"댓글\s*\d+|\d+\s*댓글")
 _VOTE_PARTICIPATION_MARKERS = (
@@ -144,7 +180,15 @@ def _panel_texts(panel_hwnd: int) -> list[str]:
     except Exception:
         pass
 
-    if len([t for t in out if len(t) > 1]) <= 2:
+    # "충분한 텍스트를 찾았다"는 판단에서 내부 윈도우 클래스명(실제 화면
+    # 내용이 아님)은 세지 않는다 — 이것들만 잡히고도 개수가 넘어가 OCR
+    # 폴백을 건너뛰면, 상세 화면이 실제로 떠 있어도 아무 내용도 못 읽는다.
+    real_texts = [
+        t
+        for t in out
+        if len(t) > 1 and not any(m in t for m in _WINDOW_CLASS_MARKERS)
+    ]
+    if len(real_texts) <= 2:
         from kakaotalk_rpa.platform.win.ocr import invalidate, ocr_lines_hwnd
 
         ocr_lines = ocr_lines_hwnd(panel_hwnd)
@@ -189,7 +233,7 @@ def _extract_vote_title_dates(texts: Sequence[str]) -> list[str]:
         m = _VOTE_DATE_IN_TITLE.search(t)
         if not m:
             continue
-        label = _normalize_mm_dd(int(m.group(1)), int(m.group(2)))
+        label = _normalize_mm_dd(*_vote_date_from_match(m))
         if label not in seen:
             seen.add(label)
             dates.append(label)
@@ -248,16 +292,16 @@ def infer_feed_list_kind(texts: Sequence[str]) -> Optional[str]:
     return None
 
 
-def _panel_content_score(panel_hwnd: int) -> float:
-    """톡게시판 본문이 실제로 보이는 패널인지 점수."""
-    texts = _panel_texts(panel_hwnd)
-    joined = " ".join(texts)
+def _content_score_from_texts(joined: str) -> float:
+    """joined 텍스트만으로 계산하는 '본문이 실제로 보이는 패널인지' 점수."""
+    from kakaotalk_rpa.platform.win.ocr import COMMENT_WORD_VARIANTS
+
     score = 0.0
     if "진행 중인 투표" in joined:
         score += 12.0
     if "상세보기" in joined:
         score += 10.0
-    if "이전 댓글 보기" in joined:
+    if any(f"이전 {v} 보기" in joined for v in COMMENT_WORD_VARIANTS):
         score += 8.0
     if "다시 투표하기" in joined:
         score += 6.0
@@ -268,6 +312,13 @@ def _panel_content_score(panel_hwnd: int) -> float:
     if "명 읽음" in joined or "📢" in joined:
         score += 2.0
     return score
+
+
+def _panel_content_score(panel_hwnd: int) -> float:
+    """톡게시판 본문이 실제로 보이는 패널인지 점수."""
+    texts = _panel_texts(panel_hwnd)
+    joined = " ".join(texts)
+    return _content_score_from_texts(joined)
 
 
 def talkboard_screen_state_win(panel_hwnd: int) -> dict:
@@ -285,7 +336,7 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
         ):
             m = _VOTE_DATE_IN_TITLE.search(t)
             if m:
-                primary_date = _normalize_mm_dd(int(m.group(1)), int(m.group(2)))
+                primary_date = _normalize_mm_dd(*_vote_date_from_match(m))
                 break
     if primary_date is None and vote_dates:
         primary_date = vote_dates[0]
@@ -295,13 +346,21 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
     vote_status_hits = _count_vote_list_markers(texts)
     feed_kind = infer_feed_list_kind(texts)
 
-    if vote_detail_open_win(panel_hwnd):
+    # 아래 세 판별 함수(원래는 각자 panel_hwnd로 _panel_texts를 다시 조회했음)를
+    # 전부 texts 기반 버전으로 바꿔, 이미 위에서 가져온 texts를 그대로 재사용
+    # 한다 — 예전엔 이 함수 하나 안에서 OCR 캡처가 최대 4번(texts 자체 +
+    # vote_detail_open_win + vote_list_visible_win + _panel_content_score)
+    # 중복 실행돼 호출 하나가 크게 느려졌을 뿐 아니라, 서로 다른 시점에 캡처된
+    # 스냅샷이 어긋나 "화면엔 상세 문구가 분명히 보이는데 screen은
+    # vote_detail이 아님"으로 판정되는 불일치까지 만들었다(2026-07-07 실측 —
+    # 로그의 텍스트샘플엔 "이전 덧글 보기"가 뻔히 보이는데 상세 미확인 처리).
+    if _vote_detail_signal_from_texts(texts):
         screen = "vote_detail"
     elif feed_kind == "vote_list":
         screen = "vote_list"
     elif feed_kind == "notice":
         screen = "notice"
-    elif vote_list_visible_win(panel_hwnd):
+    elif _vote_list_signal_from_texts(texts):
         screen = "vote_list"
     elif "진행 중인 투표" in joined or (
         "종료된 투표" in joined and "상세보기" not in joined
@@ -311,6 +370,15 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
         "공지" in joined and "진행 중인 투표" not in joined
     ):
         screen = "notice"
+    elif primary_date and vote_status_hits == 0 and not any(
+        m in joined for m in _VOTE_LIST_MARKERS
+    ):
+        # "이전 댓글 보기" 등 상세 전용 문구를 OCR이 못 읽어 위 분기에 전부
+        # 걸리지 않았더라도(2026-07-06 실측: 실제로는 상세 화면에 이미
+        # 진입했는데 인식하지 못해 남은 후보를 계속 잘못 클릭한 사례),
+        # 목록 마커·참여 배지 없이 투표 제목(날짜) 하나만 보이면 목록이
+        # 아니라 상세 화면일 가능성이 훨씬 높다 — 마지막 보루로 상세로 간주.
+        screen = "vote_detail"
 
     try:
         panel_rect = win32gui.GetWindowRect(panel_hwnd)
@@ -326,9 +394,21 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
         "feed_kind": feed_kind,
         "text_sample": texts[:12],
         "panel_rect": panel_rect,
-        "content_score": _panel_content_score(panel_hwnd),
+        "content_score": _content_score_from_texts(joined),
         "has_panel": True,
     }
+
+
+def has_network_error_win(panel_hwnd: int) -> bool:
+    """
+    톡게시판 위에 네트워크 오류 알림("네트워크 연결상태를 확인하거나 잠시
+    후 다시 시도해 주세요. (504)" 등, 2026-07-06 실측 스크린샷 확인)이 떠
+    있는지. 이 알림은 '확인' 버튼 하나짜리 표준 모달 대화상자라 감지만 하고,
+    닫는 건 호출부에서 Enter 키로 처리한다.
+    """
+    texts = _panel_texts(panel_hwnd)
+    joined = " ".join(texts)
+    return any(m in joined for m in _NETWORK_ERROR_MARKERS)
 
 
 def detail_matches_target_date(
@@ -449,8 +529,72 @@ def panel_tab_signature_win(panel_hwnd: int, *, pid: int = 0) -> dict:
     }
 
 
+_VOTE_TITLE_DATE_RE = re.compile(r"\d{1,2}/\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일")
+
+# OCR이 "★"(별표)를 "*"·"十"·"☆" 등 비슷하게 생긴 다른 글자로 읽는 경우가
+# 흔하다(2026-07-07 실사용자 로그 확인 — 같은 방인데 행마다 "*"로도, "十"로도
+# 찍힘). 비교 전에 같은 기호로 정규화한다.
+_STAR_CONFUSION_MAP = str.maketrans({"★": "*", "☆": "*", "✻": "*", "✳": "*", "十": "*"})
+
+
+def _normalize_stars(text: str) -> str:
+    return text.translate(_STAR_CONFUSION_MAP)
+
+
+def _pattern_match_ratio(pattern: str, text: str) -> float:
+    """
+    패턴이 text 안에 (오독을 감안해) 얼마나 들어있는지 0~1로 반환.
+
+    2026-07-08 실사용자 로그로 회귀 발견: 최초 구현은
+    `SequenceMatcher(pattern, text).ratio()` — 두 문자열 **전체**의 유사도라,
+    text가 "07/08 수요일 공감&투표"처럼 패턴("공감&투표") 앞에 날짜·요일이
+    붙어 길어지기만 해도 비율이 낮아져(실측 0.5) 완전히 정확한 매칭인데도
+    임계값(0.55)에 미달해 탈락했다 — 패턴이 하나뿐이고 별표 오독도 없는
+    가장 단순한 방에서 오히려 회귀가 난 것. "text가 pattern을 포함하는가"를
+    보려는 것이지 "두 문자열이 서로 닮았는가"가 아니므로, **패턴 글자 수
+    대비 매칭된 글자 수의 비율**로 바꾼다 — text에 패턴 앞뒤로 다른 텍스트가
+    얼마나 붙어있든 영향받지 않고, 패턴 자체의 글자가 얼마나 그대로
+    남아있는지만 본다. 완전 포함이면 1.0, 오독으로 몇 글자만 어긋나면 그
+    비율만큼만 낮아진다.
+    """
+    np_ = _normalize_stars(pattern)
+    if not np_:
+        return 0.0
+    nt = _normalize_stars(text)
+    matcher = difflib.SequenceMatcher(None, np_, nt)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / len(np_)
+
+
+# 이 방(count>1, 다중 투표 카드) 화면의 OCR 품질이 유독 나빠(2026-07-07
+# 실사용자 로그) "★"뿐 아니라 "체류"→"제류", "댓글"→"덧글", "명"→"영" 등
+# 문자 단위 오독이 곳곳에 흩어져 있었다 — 완전 일치(정규화 포함)로는
+# 끝이 없어(하나 고치면 다른 글자에서 또 실패), difflib 기반 퍼지 매칭으로
+# 전환한다. 위 "패턴 포함 비율" 방식으로 재계산한 결과 정답 후보는
+# 0.85~1.0, 오답(다른 투표 카드) 후보는 0.46 안팎으로 이전보다 더 뚜렷이
+# 갈려 0.6을 기준으로 삼음("이전 댓글 보기" 문구 찾기에 쓰는
+# `find_phrase_pos`의 기존 관례 min_ratio=0.6과 동일).
+_TITLE_MATCH_MIN_RATIO = 0.6
+
+
 def is_vote_list_title(text: str, title_patterns: Sequence[str] = ()) -> bool:
-    """투표 목록 카드 제목인지 (MM/DD + 공감&투표 등)."""
+    """
+    투표 목록 카드 제목인지 (날짜 + 공감&투표 등).
+
+    날짜 표기가 "07/06"처럼 슬래시 형태인 방이 대부분이었지만, count>1
+    (투표 카드 여러 개) 방 중에는 "7월 7일"처럼 한글 표기를 쓰는 경우가
+    있다(2026-07-07 실사용자 로그로 확인 — 이 검사가 슬래시 형태만 인정해
+    실제 OCR이 6개 투표 제목을 전부 정확히 읽었는데도 전부 탈락 처리돼,
+    `list_talkboard_vote_cards_win`이 내용 기반 후보를 하나도 못 만들고
+    좌표 추정 폴백(`__row_N`)으로 넘어가 title_patterns를 완전히 무시한 채
+    엉뚱한 행을 클릭해버렸다). 두 표기를 모두 인정하도록 수정.
+
+    이후 title_patterns 비교를 "★"/"*" 정규화까지 포함한 정확 일치로
+    바꿨는데도 재현 로그에서 같은 증상이 또 나왔다 — "체류"가 "제류"로,
+    "★"가 "十"로 찍히는 등 이 방 특유의 잦은 OCR 오독이 계속 다른 글자에서
+    걸렸다. 문자 하나씩 예외를 추가하는 대신, difflib 유사도 기반 퍼지
+    매칭(`_pattern_match_ratio`)으로 바꿔 이런 산발적 오독을 통째로 흡수한다.
+    """
     text = text.strip()
     if len(text) < 4 or len(text) > 80:
         return False
@@ -458,20 +602,17 @@ def is_vote_list_title(text: str, title_patterns: Sequence[str] = ()) -> bool:
         return False
     if "톡게시판" in text or "공개투표로 확인" in text:
         return False
-    if not re.search(r"\d{1,2}/\d{1,2}", text):
+    if not _VOTE_TITLE_DATE_RE.search(text):
         return False
     if "공감" not in text and "투표" not in text:
         return False
-    if title_patterns and not any(p in text for p in title_patterns):
-        return False
+    if title_patterns:
+        if not any(
+            _pattern_match_ratio(p, text) >= _TITLE_MATCH_MIN_RATIO
+            for p in title_patterns
+        ):
+            return False
     return True
-
-
-def _vote_title_date_key(title: str) -> tuple[int, int]:
-    m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})", title)
-    if not m:
-        return (0, 0)
-    return (int(m.group(1)), int(m.group(2)))
 
 
 _VOTE_ROW_HEIGHT_DEFAULT = 86.0
@@ -525,6 +666,12 @@ def _vote_row_geometry(
             continue
         cy = y0 + i * row_h
         if cy > pb - 24:
+            # 0번째 행만은 패널이 비정상적으로 작게 측정된 순간이라도(예:
+            # 리사이즈 중 rect를 읽음) 최소 1개는 후보로 남긴다 — 여기서
+            # 완전히 빈 리스트를 반환하면 호출부의 모든 클릭 후보가 사라져
+            # "시도 없음"으로 전부 실패하는 사례가 실측 확인됨(2026-07-06).
+            if i == 0:
+                rows.append((x0, min(cy, pb - 12)))
             break
         rows.append((x0, cy))
     return rows
@@ -542,7 +689,6 @@ def list_talkboard_vote_cards_win(
 
     patterns = tuple(title_patterns)
     pl, pt, pr, pb = win32gui.GetWindowRect(panel_hwnd)
-    w, h = max(1, pr - pl), max(1, pb - pt)
     found: list[tuple[str, float, float]] = []
 
     try:
@@ -564,23 +710,60 @@ def list_talkboard_vote_cards_win(
         pass
 
     if not found:
-        titles: list[str] = []
+        # UIA로 위치를 못 읽으면(MoimFeedView는 커스텀 렌더링이라 대부분 이 경우)
+        # OCR 단어 좌표(ocr_words_hwnd)를 화면에 보이는 줄 단위로 묶어 **실제
+        # 측정된 위치**를 그대로 쓴다.
+        #
+        # 예전에는 OCR 텍스트(문자열만, 위치 정보 없음)만 모은 뒤 "목록은
+        # 패널 상단에서 일정 오프셋(start_y)부터 균등한 행높이(row_h)로 나열된다"
+        # 고 가정해 y좌표를 계산으로 만들어냈다. 하지만 실제 화면엔 "채팅방
+        # 밖의 생각도 궁금하다면?" 배너처럼 **가변적인 높이의 요소**가 목록
+        # 위에 나타날 수 있어(2026-07-06 실사용자 스크린샷 확인), 그 가정과
+        # 실제 레이아웃이 어긋나면 계산된 좌표가 인접 행(예: 07/06을 찾았다고
+        # 인식했는데 실제 클릭은 07/05 위치)으로 밀려버리는 문제가 있었다.
+        # OCR 단어는 실측 화면 좌표(x, y, width, height)를 그대로 갖고 있으므로
+        # 그 좌표를 직접 쓰면 배너 유무·행 높이 변화와 무관하게 항상 정확하다.
+        from kakaotalk_rpa.platform.win.ocr import ocr_words_hwnd
+
+        words = ocr_words_hwnd(panel_hwnd)
+        rows: list[list] = []
+        for word in sorted(words, key=lambda word: word.y):
+            for row in rows:
+                if abs(row[0].y - word.y) <= 12.0:
+                    row.append(word)
+                    break
+            else:
+                rows.append([word])
+
         seen: set[str] = set()
-        for text in _panel_texts(panel_hwnd):
-            t = text.strip()
-            if not is_vote_list_title(t, patterns):
+        for row in rows:
+            row.sort(key=lambda word: word.x)
+            # 단어 사이에 공백을 넣어 원래 화면의 띄어쓰기를 보존한다 — 이어
+            # 붙이면(예: "07/06월요일공감&투표") 날짜 뒤 텍스트와 경계가 없어져
+            # 이후 패턴/날짜 매칭이 실측 화면과 다르게 동작할 위험이 있다
+            # (2026-07-06 사용자 지적: 로그가 띄어쓰기 없이 찍힘).
+            text = " ".join(word.text for word in row).strip()
+            # 이슈 70·71에서 실사용자 로그로만 원인을 추적할 수 있었다 —
+            # is_vote_list_title이 왜 이 행을 탈락시켰는지(날짜 형식·별표
+            # 문자 혼동 등) 매번 재현 로그를 따로 요청하는 대신, 원본 OCR
+            # 텍스트와 통과 여부를 그대로 남겨 다음 실행 로그만으로 바로
+            # 확인할 수 있게 한다(2026-07-07 사용자 요청 계열 — trace 진단).
+            passed = is_vote_list_title(text, patterns)
+            from kakaotalk_rpa.console import trace
+
+            trace(f"투표목록_행_원문 text={text!r} 통과={passed}")
+            if not passed:
                 continue
-            if t in seen:
+            if text in seen:
                 continue
-            seen.add(t)
-            titles.append(t)
-        titles.sort(key=_vote_title_date_key, reverse=True)
-        row_h = max(56.0, min(78.0, h / max(4, len(titles) + 2)))
-        start_y = pt + min(95.0, h * 0.11)
-        cx = pl + w * 0.42
-        for i, title in enumerate(titles):
-            cy = start_y + i * row_h + row_h * 0.5
-            found.append((title, cx, cy))
+            seen.add(text)
+            xs = [word.x for word in row]
+            xe = [word.x + word.width for word in row]
+            ys = [word.y for word in row]
+            ye = [word.y + word.height for word in row]
+            cx = (min(xs) + max(xe)) / 2.0
+            cy = (min(ys) + max(ye)) / 2.0
+            found.append((text, cx, cy))
 
     if not found:
         for i, (cx, cy) in enumerate(_vote_row_geometry(panel_hwnd)):
@@ -598,9 +781,8 @@ def list_talkboard_vote_cards_win(
     return cards
 
 
-def vote_list_visible_win(panel_hwnd: int) -> bool:
-    """투표 탭 목록 화면인지."""
-    texts = _panel_texts(panel_hwnd)
+def _vote_list_signal_from_texts(texts: Sequence[str]) -> bool:
+    """이미 가져온 texts만으로 투표 목록 화면 여부를 판별 — 재조회 없음."""
     if infer_feed_list_kind(texts) == "vote_list":
         return True
     for text in texts:
@@ -609,6 +791,11 @@ def vote_list_visible_win(panel_hwnd: int) -> bool:
         if any(m in text for m in _VOTE_PARTICIPATION_MARKERS) and len(text.strip()) <= 24:
             return True
     return False
+
+
+def vote_list_visible_win(panel_hwnd: int) -> bool:
+    """투표 탭 목록 화면인지."""
+    return _vote_list_signal_from_texts(_panel_texts(panel_hwnd))
 
 
 def notice_list_visible_win(panel_hwnd: int) -> bool:
@@ -622,6 +809,63 @@ def notice_list_visible_win(panel_hwnd: int) -> bool:
     )
 
 
+def _texts_have_detail_signal(texts: Sequence[str]) -> bool:
+    """
+    OCR 텍스트 집합이 '투표 상세(댓글) 화면' 신호를 갖는지 — 공백·단어 순서에
+    관대하게 판별한다.
+
+    예전엔 joined 문자열에 "이전 댓글 보기" 같은 **정확한 문구**가 그대로
+    들어있는지만 봤는데, (1) OCR이 "이전 댓글 보기"를 "이전댓글보기"처럼 공백
+    없이 읽거나, (2) winocr이 시각적으로 한 줄인 텍스트를 배열상 멀리 떨어진
+    두 조각("이전" … "댓글 보기 71")으로 내보내면(2026-07-06 실측), joined에
+    정확한 substring이 안 생겨 상세 화면인데도 감지에 실패했다 — 이 때문에
+    상세에 이미 진입했는데도 "미확인"으로 판정돼 투표 카드를 계속 잘못 클릭하는
+    사고로 이어졌다(2026-07-07 실측). 그래서 (1) 공백을 모두 제거한 문자열에서
+    substring을 찾고, (2) 그래도 안 걸리면 상세 화면에만 나오는 **단어 조합**의
+    존재로 판별한다.
+    """
+    from kakaotalk_rpa.platform.win.ocr import COMMENT_WORD_VARIANTS
+
+    joined_nospace = re.sub(r"\s+", "", " ".join(texts))
+    # "댓글"의 흔한 OCR 오인식("닷글"/"덧글" 등, 2026-07-07 실측)도 같이
+    # 인정해야 "이전 댓글 보기" 계열 문구를 놓치지 않는다.
+    detail_nospace_suffixes = ("댓글보기", "덧글보기", "닷글보기", "댔글보기")
+    if any(f"이전{sfx}" in joined_nospace for sfx in detail_nospace_suffixes):
+        return True
+    if any(m in joined_nospace for m in ("다시투표하기", "투표마감", "종료된투표입니다")):
+        return True
+    # 단어 조합 폴백 — 목록/공지 화면엔 없는 조합만 쓴다.
+    #  · "댓글"(오인식 변형 포함)+"보기": 목록엔 "보기"가 없고, 공지의
+    #    "댓글 N"엔 "보기"가 없다.
+    #  · "다시"+"투표하기": 상세의 '다시 투표하기' 버튼.
+    has_daetgeul = any(v in joined_nospace for v in COMMENT_WORD_VARIANTS)
+    has_bogi = "보기" in joined_nospace
+    if has_daetgeul and has_bogi:
+        return True
+    if "다시" in joined_nospace and "투표하기" in joined_nospace:
+        return True
+    # 오늘 막 시작한 투표라 아직 아무도(이 계정도) 투표하지 않은 상태면
+    # "다시 투표하기"가 아니라 "투표하기"만 보일 수 있다(2026-07-07 실측
+    # 의심 — 상세에 진입했는데 "다시"가 없어 미검출된 사례). 목록 화면의
+    # 전용 마커(진행 중인 투표/종료된 투표 헤더)가 없을 때만 인정해 목록의
+    # 다른 텍스트와 혼동하지 않게 한다.
+    if "투표하기" in joined_nospace and not any(
+        m in joined_nospace for m in ("진행중인투표", "종료된투표")
+    ):
+        return True
+    return False
+
+
+def _vote_detail_signal_from_texts(texts: Sequence[str]) -> bool:
+    """이미 가져온 texts만으로 상세(댓글) 화면 여부를 판별 — 재조회 없음."""
+    joined = " ".join(texts)
+    if _texts_have_detail_signal(texts):
+        return True
+    if "상세보기" in joined and not any(m in joined for m in _VOTE_LIST_MARKERS):
+        return True
+    return False
+
+
 def vote_detail_open_win(
     panel_hwnd: int,
     *,
@@ -631,13 +875,7 @@ def vote_detail_open_win(
     """투표 상세(댓글) 화면인지."""
     _ = pid
     _ = chat_hwnd
-    texts = _panel_texts(panel_hwnd)
-    joined = " ".join(texts)
-    if any(m in joined for m in _VOTE_DETAIL_MARKERS):
-        return True
-    if "상세보기" in joined and not any(m in joined for m in _VOTE_LIST_MARKERS):
-        return True
-    return False
+    return _vote_detail_signal_from_texts(_panel_texts(panel_hwnd))
 
 
 def ensure_talkboard_vote_tab_win(
@@ -648,7 +886,7 @@ def ensure_talkboard_vote_tab_win(
 ) -> bool:
     """투표 탭으로 전환 — 마우스 이동·클릭 우선, 공지/투표 탭 AX 구분 검증."""
     from kakaotalk_rpa.ax import activate_app, click_at, move_mouse, press_shortcut
-    from kakaotalk_rpa.platform.keys import ESCAPE_KEY, KEY_RIGHT
+    from kakaotalk_rpa.platform.keys import ESCAPE_KEY
 
     # chat_hwnd가 있으면 그 창을 바로 포커스한다. activate_app(pid)는 항상
     # "카카오톡" 메인 창을 우선 포커스하므로, 특정 방의 톡게시판을 다루는
@@ -676,33 +914,42 @@ def ensure_talkboard_vote_tab_win(
 
     from kakaotalk_rpa.platform.win.ocr import invalidate as _ocr_invalidate
 
-    for attempt in range(3):
-        tx, ty, _src = resolve_vote_tab_click_pos(
-            panel_hwnd, chat_hwnd=chat_hwnd, pid=pid
-        )
-        move_mouse(tx, ty)
-        time.sleep(0.12)
-        click_at(tx, ty)
-        _ocr_invalidate(panel_hwnd)
-        time.sleep(0.35)
+    # 투표 탭 클릭은 한 번만 하고, 그 뒤로는 느긋하게 여러 번 "확인만" 한다.
+    # 예전에는 클릭 후 곧바로(0.35초) 검증해 실패하면 공지 탭을 다시 클릭했다가
+    # →→로 돌아오는 "복구" 동작을 최대 3회 반복했는데, 톡게시판 본문 렌더링이
+    # 네트워크 상태에 따라 원래 느릴 수 있는 상황에서 이 복구 동작 자체가 화면을
+    # 공지↔투표로 계속 오가게 만들어 오히려 매번 다시 렌더링을 트리거하고, 결과
+    # 적으로 검증이 더 어려워지는 역효과를 냈다(2026-07-06 사용자 관찰: 마우스가
+    # 공지 탭으로 되돌아가고 내용도 공지 목록으로 보임 — 자동화 스스로가 만든
+    # 깜빡임이었음). 클릭은 최소로, 대기는 넉넉하게 — 재확인만 하고 별도
+    # 클릭·키 입력은 하지 않는다.
+    from kakaotalk_rpa.console import trace
+
+    tx, ty, src = resolve_vote_tab_click_pos(
+        panel_hwnd, chat_hwnd=chat_hwnd, pid=pid
+    )
+    trace(f"투표탭 클릭 시도 pos=({tx:.0f},{ty:.0f}) source={src}")
+    move_mouse(tx, ty)
+    time.sleep(0.15)
+    click_at(tx, ty)
+    _ocr_invalidate(panel_hwnd)
+
+    # 재확인 횟수는 낮게 유지한다 — is_on_vote_tab_win 한 번 호출이 화면 판독을
+    # 위해 OCR을 새로 돌리는데, 이 OCR 한 번이 실측 수십~수백 ms가 아니라
+    # 1초 이상 걸리는 시스템이 있다(2026-07-06 실측: 반복 10회짜리 검증 루프
+    # 하나가 15초 가까이 걸림 — 대기 시간이 아니라 OCR 자체가 느린 것이었음).
+    # 재확인 횟수를 늘려봐야 "더 기다리는" 효과가 없고 그냥 느린 OCR을 여러 번
+    # 반복 실행할 뿐이라, 횟수는 최소로 하고 각 회차의 OCR 자체가 이미 충분한
+    # 여유 시간 역할을 하도록 둔다.
+    for i in range(3):
+        time.sleep(0.1)
         if is_on_vote_tab_win(panel_hwnd):
+            trace(f"투표탭 전환 확인됨 ({i + 1}번째 재확인)")
             return True
 
-        nx, ny, _nsrc = resolve_notice_tab_click_pos(
-            panel_hwnd, chat_hwnd=chat_hwnd, pid=pid
-        )
-        move_mouse(nx, ny)
-        time.sleep(0.08)
-        click_at(nx, ny)
-        _ocr_invalidate(panel_hwnd)
-        for _ in range(2):
-            press_shortcut(KEY_RIGHT)
-            time.sleep(0.05)
-        time.sleep(0.35)
-        if is_on_vote_tab_win(panel_hwnd):
-            return True
-
-    return is_on_vote_tab_win(panel_hwnd)
+    ok = is_on_vote_tab_win(panel_hwnd)
+    trace(f"투표탭 전환 {'확인됨(마지막 재확인)' if ok else '실패'}")
+    return ok
 
 
 def is_talkboard_open(pid: int, *, chat_hwnd: Optional[int] = None) -> bool:
@@ -746,6 +993,60 @@ def _is_valid_hwnd(hwnd: int) -> bool:
         return False
 
 
+# 탭 바("투표"/"공지" 글자) 위치는 매번 OCR로 다시 찾아야 하는데, 정작 이
+# 탭 바 자체는 창 안에서 항상 같은 상대 위치에 있다(2026-07-08 사용자 지적
+# — "이 부분은 변하지 않고 항상 고정이 되니까 인식 안 돼도 위치를 기억해서
+# 처리해줘"). OCR이 그 글자를 못 읽어도, **이전에 한 번이라도 성공한 위치**를
+# 셸 창 비율(가로/세로 %)로 기억해뒀다가 그대로 재사용하면 매번 완전 일치
+# OCR에 기대지 않아도 된다. 절대 좌표가 아니라 셸 창 크기 대비 비율로
+# 저장해, 창 크기가 살짝 달라져도(리사이즈 등) 그대로 맞는다. 프로세스
+# 재시작 후에도 쓸 수 있도록 파일에 저장한다.
+_TAB_POS_CACHE_PATH = Path("win_tab_pos_cache.json")
+_tab_pos_cache: dict[str, tuple[float, float]] = {}
+_tab_pos_cache_loaded = False
+
+
+def _load_tab_pos_cache() -> None:
+    global _tab_pos_cache, _tab_pos_cache_loaded
+    if _tab_pos_cache_loaded:
+        return
+    _tab_pos_cache_loaded = True
+    try:
+        if _TAB_POS_CACHE_PATH.exists():
+            data = json.loads(_TAB_POS_CACHE_PATH.read_text(encoding="utf-8"))
+            _tab_pos_cache = {k: (float(v[0]), float(v[1])) for k, v in data.items()}
+    except Exception:
+        _tab_pos_cache = {}
+
+
+def _remember_tab_pos(
+    label: str, pos: tuple[float, float], shell_rect: tuple[int, int, int, int]
+) -> None:
+    _load_tab_pos_cache()
+    l, t, r, b = shell_rect
+    w, h = r - l, b - t
+    if w <= 0 or h <= 0:
+        return
+    _tab_pos_cache[label] = ((pos[0] - l) / w, (pos[1] - t) / h)
+    try:
+        _TAB_POS_CACHE_PATH.write_text(
+            json.dumps(_tab_pos_cache, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def _recall_tab_pos(
+    label: str, shell_rect: tuple[int, int, int, int]
+) -> Optional[tuple[float, float]]:
+    _load_tab_pos_cache()
+    frac = _tab_pos_cache.get(label)
+    if not frac:
+        return None
+    l, t, r, b = shell_rect
+    return (l + frac[0] * (r - l), t + frac[1] * (b - t))
+
+
 def resolve_notice_tab_click_pos(
     panel_hwnd: int,
     *,
@@ -753,9 +1054,13 @@ def resolve_notice_tab_click_pos(
     pid: int = 0,
 ) -> tuple[float, float, str]:
     """톡게시판 공지(1번째) 탭 클릭 좌표 — 셸 창 기준 px."""
+    layout_rect: Optional[tuple[int, int, int, int]] = None
     try:
         from kakaotalk_rpa.platform.win.ocr import find_label_pos
 
+        layout_rect = _talkboard_tab_layout_rect(
+            panel_hwnd, pid=pid, chat_hwnd=chat_hwnd
+        )
         shell = None
         if pid:
             shell = find_talkboard_shell_hwnd(pid, panel_hwnd, chat_hwnd=chat_hwnd)
@@ -763,9 +1068,15 @@ def resolve_notice_tab_click_pos(
             shell = _top_level_eva_hwnd(panel_hwnd) or panel_hwnd
         ocr_pos = find_label_pos(shell, "공지", y_max_frac=0.15)
         if ocr_pos:
+            _remember_tab_pos("공지", ocr_pos, layout_rect)
             return ocr_pos[0], ocr_pos[1], "ocr_label"
     except Exception:
         pass
+
+    if layout_rect:
+        recalled = _recall_tab_pos("공지", layout_rect)
+        if recalled:
+            return recalled[0], recalled[1], "remembered_pos"
 
     tx, ty, source = resolve_vote_tab_click_pos(
         panel_hwnd, chat_hwnd=chat_hwnd, pid=pid
@@ -821,7 +1132,7 @@ def click_talkboard_vote_title_win(
     click_pos: Optional[tuple[float, float]] = None,
 ) -> dict:
     """톡게시판 목록에서 투표 클릭 → 상세 진입 (날짜 검증·뒤로가기 재시도)."""
-    from kakaotalk_rpa.ax import activate_app, click_at
+    from kakaotalk_rpa.ax import activate_app, click_at, mouse_scroll_at
 
     try:
         from kakaotalk_rpa.chat_harvest import _session_chat_hwnd
@@ -888,13 +1199,6 @@ def click_talkboard_vote_title_win(
             row_candidates.append(alt)
 
     labels = tuple(target_date_labels)
-    last_detail: dict = {
-        "ok": False,
-        "channel": "mouse",
-        "method": "none",
-        "detail": "시도 없음",
-        "opened": False,
-    }
 
     # (라벨, 클릭좌표) 후보 목록 — click_pos(목록 텍스트를 실제로 찾아낸
     # 좌표)가 있으면 row_index 기반 추정보다 먼저 시도한다. row_index 추정은
@@ -905,41 +1209,124 @@ def click_talkboard_vote_title_win(
     pos_candidates: list[tuple[str, tuple[float, float]]] = []
     if click_pos is not None:
         pos_candidates.append(("text_pos", (click_pos[0], click_pos[1])))
+    row_resolve_failures = 0
     for row_i in row_candidates[:5]:
         panel = find_talkboard_panel(pid, chat_hwnd=_session_chat_hwnd) or panel
         if not panel or not _is_valid_hwnd(panel.hwnd):
+            row_resolve_failures += 1
             continue
         row_pos = resolve_vote_row_click_pos(panel.hwnd, row_i)
         if row_pos:
             pos_candidates.append((f"row_{row_i}", row_pos))
+        else:
+            row_resolve_failures += 1
+
+    # 후보가 하나도 없으면 이후 반복문이 그냥 통과해버려 원인 불명의 "시도
+    # 없음"으로만 남는다(2026-07-06 실측) — click_pos 유무·행 후보 실패 수를
+    # 남겨 다음번에 원인을 바로 알 수 있게 한다.
+    last_detail: dict = {
+        "ok": False,
+        "channel": "mouse",
+        "method": "none",
+        "detail": (
+            f"시도 없음 (click_pos={'있음' if click_pos is not None else '없음'}, "
+            f"행후보 {len(row_candidates[:5])}개 중 {row_resolve_failures}개 실패)"
+        ),
+        "opened": False,
+    }
+
+    from kakaotalk_rpa.console import trace
+    from kakaotalk_rpa.platform.win.ocr import invalidate as _ocr_invalidate
+
+    trace(f"투표카드 클릭 후보 {len(pos_candidates)}개: {[label for label, _ in pos_candidates]}")
 
     for label, (cx, cy) in pos_candidates:
         panel = find_talkboard_panel(pid, chat_hwnd=_session_chat_hwnd) or panel
         if not panel or not _is_valid_hwnd(panel.hwnd):
             continue
+
+        # 새 후보를 클릭하기 전에 화면이 여전히 목록인지 먼저 확인한다.
+        # 이전 후보의 클릭이 실제로는 상세 화면 진입에 성공했는데 그 순간엔
+        # 인식하지 못했을 수 있다(2026-07-06 실측: 상세 화면에 이미 들어갔는데
+        # "상세화면 미확인"으로 계속 남은 후보들을 목록 좌표 그대로 계속
+        # 클릭하다가 결국 카카오톡 창이 전부 닫히는 사고로 이어짐). 목록이
+        # 아니면 남은 후보를 계속 클릭하지 않고 여기서 순회를 멈춘다.
+        cur_state = talkboard_screen_state_win(panel.hwnd)
+        if cur_state.get("screen") == "vote_detail":
+            if not labels or detail_matches_target_date(panel.hwnd, labels):
+                trace(f"  {label} 시도 전 이미 목표 상세 화면 확인됨 — 이전 클릭이 성공한 것으로 판단")
+                return {
+                    "ok": True,
+                    "channel": "mouse",
+                    "method": f"{label}:already_open",
+                    "pos": (cx, cy),
+                    "opened": True,
+                    "screen": cur_state,
+                    "detail": f"이전 시도에서 이미 상세 진입 확인 date={cur_state.get('primary_date')!r}",
+                }
+            trace(f"  {label} 시도 전 확인: 목록이 아닌 다른 상세 화면 감지 → 후보 순회 중단")
+            click_detail_back_win(panel.hwnd, pid=pid, chat_hwnd=_session_chat_hwnd)
+            last_detail = {
+                "ok": False,
+                "channel": "mouse",
+                "method": "none",
+                "pos": (cx, cy),
+                "opened": True,
+                "screen": cur_state,
+                "detail": (
+                    f"후보 순회 중단 — 목록을 벗어난 상세 화면 감지 "
+                    f"date={cur_state.get('primary_date')!r} want={list(labels)}"
+                ),
+            }
+            break
+
         try:
             pl, pt, pr, pb = win32gui.GetWindowRect(panel.hwnd)
         except Exception:
             continue
         w = max(1, pr - pl)
+        # title_dbl(더블클릭)을 맨 먼저 시도한다 — 예전엔 단일클릭 2번(row_title,
+        # card_body)을 먼저 시도한 뒤에야 더블클릭을 했는데, 이 목록이 실제로는
+        # "더블클릭해야 상세 진입"하는 커스텀 UI라면 앞선 단일클릭들이 같은
+        # 위치 근처에 남아 있다가 더블클릭 타이밍/클릭횟수 판정과 겹쳐(트리플
+        # 클릭처럼 인식되는 등) 오히려 더블클릭이 무시될 수 있다(2026-07-07
+        # 사용자 관찰: 더블클릭 방식조차 계속 "상세화면 미확인"으로 실패).
+        # 후보 위치에 처음 닿는 클릭이 곧바로 더블클릭이 되도록 순서를 바꾼다.
         attempts: list[tuple[str, tuple[float, float], int]] = [
+            ("title_dbl", (cx, cy), 2),
             ("row_title", (cx, cy), 1),
             ("card_body", (pl + w * 0.32, cy + 8), 1),
-            ("title_dbl", (cx, cy), 2),
         ]
 
         wrong_date = False
         method_used = "none"
         last_pos = (cx, cy)
         for method, (x, y), clicks in attempts:
+            trace(f"  {label}:{method} 클릭 시도 pos=({x:.0f},{y:.0f})")
             click_at(x, y, clicks=clicks)
+            # 클릭 직후 화면이 아직 전환 중일 때 이전(클릭 전) 캐시된 OCR 텍스트를
+            # 그대로 읽으면, 실제로는 다른 행이 열렸는데도 캐시에 남아있던 옛
+            # 목록/상세 텍스트가 우연히 원하는 날짜와 일치해 검증을 통과시키는
+            # 오탐이 생길 수 있다(2026-07-06 실측: 로그는 목표 날짜로 검증됐다고
+            # 나왔지만 실제 화면은 인접 행이 열려 있었음). 클릭할 때마다 캐시를
+            # 무효화해 항상 새로 캡처하도록 강제한다.
+            _ocr_invalidate(panel.hwnd)
             method_used = f"{label}:{method}"
             last_pos = (x, y)
-            for _ in range(14):
-                time.sleep(0.12)
+            # talkboard_screen_state_win 한 번이 OCR을 새로 돌리는데, 이게
+            # 시스템 상태에 따라 0.3초~1.5초로 편차가 크다(2026-07-06 실측:
+            # 어떤 실행은 회당 1.4초, 어떤 실행은 회당 0.3초). 너무 많이
+            # 반복하면(과거 10회) 느릴 때 방식 하나에 15초 가까이 걸리고,
+            # 너무 적으면(3회) 빠를 때조차 실제 렌더링 여유가 부족해 성공한
+            # 클릭도 놓칠 수 있어(2026-07-06 실측: 18번 시도 전부 미확인) 5회로
+            # 절충한다.
+            saw_detail_screen = False
+            for _ in range(5):
+                time.sleep(0.1)
                 state = talkboard_screen_state_win(panel.hwnd)
                 if state.get("screen") != "vote_detail":
                     continue
+                saw_detail_screen = True
                 if not labels or detail_matches_target_date(panel.hwnd, labels):
                     return {
                         "ok": True,
@@ -953,8 +1340,31 @@ def click_talkboard_vote_title_win(
                             f"({method_used}) pos={last_pos}"
                         ),
                     }
+                # "날짜 불일치"와 "아직 날짜를 못 읽음(렌더링 지연)"은 다르다 —
+                # primary_date/vote_dates가 아예 비어 있으면 화면이 아직 다
+                # 그려지지 않았을 뿐 확정된 오답이 아닐 수 있다(2026-07-06 실측:
+                # got=None으로 매번 "날짜 불일치" 처리돼 불필요하게 뒤로가기 후
+                # 재시도를 반복 — 톡게시판 진입~상세 진입까지 2분 이상 소요된
+                # 원인). 이 경우 뒤로가지 않고 같은 자리에서 한 번 더 읽는다.
+                #
+                # screen은 이미 "vote_detail"로 확인된 상태다(2026-07-07 실측:
+                # "다시 투표하기"·"이전 덧글 보기" 등이 텍스트샘플에 뻔히
+                # 보이는데도 날짜만 못 읽어 이 분기를 계속 타면서 최종
+                # 메시지가 "상세화면 미확인"으로 잘못 남아 사용자가 혼란을
+                # 겪었다). 더블클릭 직후 화면이 위/아래로 살짝 스크롤돼 제목
+                # (날짜)이 화면 밖으로 밀려난 상태일 수 있어, 패널 위쪽으로
+                # 스크롤해 제목을 다시 보이게 한 뒤 재확인한다.
+                primary = state.get("primary_date")
+                vote_dates = state.get("vote_dates") or []
+                if not primary and not vote_dates:
+                    scroll_center = (pl + w * 0.5, pt + (pb - pt) * 0.3)
+                    mouse_scroll_at(scroll_center[0], scroll_center[1], lines=6, times=2)
+                    _ocr_invalidate(panel.hwnd)
+                    continue
+                # 날짜는 읽혔는데 원하는 날짜가 아님 — 확정된 오답이므로 뒤로가기.
+                trace(f"  {label}:{method} 날짜 불일치 got={primary!r} want={list(labels)} → 뒤로가기")
                 wrong_date = True
-                got = state.get("primary_date")
+                got = primary
                 click_detail_back_win(
                     panel.hwnd, pid=pid, chat_hwnd=_session_chat_hwnd
                 )
@@ -975,6 +1385,32 @@ def click_talkboard_vote_title_win(
                     ),
                 }
                 break
+            else:
+                # 원인 진단용 — 그 순간 OCR이 실제로 뭘 읽었는지 남긴다.
+                # 상세 화면 자체는 확인됐는데 날짜만 못 읽어 재시도하다 5회를
+                # 다 쓴 경우와, 상세 화면 자체를 아예 못 본 경우를 구분한다
+                # (2026-07-07 실측: 전자인데도 "상세화면 미확인"이라고만 남아
+                # 사용자가 혼란을 겪음 — 실제로는 상세 화면은 맞았고 날짜
+                # 확인만 안 된 상태였음).
+                sample = state.get("text_sample") or []
+                reason = (
+                    "상세화면은 확인됐으나 날짜 미확인" if saw_detail_screen else "상세화면 미확인"
+                )
+                trace(f"  {label}:{method} {reason} → 다음 방식 (텍스트샘플={sample})")
+                # 시도는 분명히 했는데(클릭 + 재확인) 상세 화면이 한 번도
+                # 감지되지 않은 경우 — 최종 실패 메시지가 기본값("시도 없음")
+                # 그대로 남아 실제로는 여러 번 시도했다는 사실이 로그에서
+                # 안 보이는 문제가 있었다(2026-07-06 실측: 18번 다 시도했는데
+                # 최종 메시지는 "시도 없음"). 시도 내역을 반영해 갱신한다.
+                last_detail = {
+                    "ok": False,
+                    "channel": "mouse",
+                    "method": method_used,
+                    "pos": last_pos,
+                    "opened": saw_detail_screen,
+                    "screen": state,
+                    "detail": f"{label}:{method} {reason}(시도함)",
+                }
             if wrong_date:
                 break
 
@@ -1000,7 +1436,9 @@ def resolve_vote_tab_click_pos(
     항상 맞는 위치를 찾을 수 있어 정적 좌표 캘리브레이션보다 신뢰도가 높다.
     2순위: "투표" 글자가 작아 OCR이 깨뜨리는 경우가 있어(2026-07-06 실측),
     양 끝 "공지"·"퀴즈" 라벨로 3번째 탭 위치를 보간.
-    3순위(OCR 모두 실패 시): 톡게시판 **셸** 창 왼쪽 위 기준 정적 px 캘리브레이션.
+    3순위: 탭 바 위치는 창 안에서 항상 같은 상대 위치라(2026-07-08 사용자
+    지적) 이전에 OCR로 한 번이라도 성공했던 위치를 기억해뒀다가 재사용.
+    4순위(전부 실패 시): 톡게시판 **셸** 창 왼쪽 위 기준 정적 px 캘리브레이션.
     """
     try:
         layout_rect = _talkboard_tab_layout_rect(
@@ -1009,25 +1447,31 @@ def resolve_vote_tab_click_pos(
     except Exception:
         layout_rect = (0, 0, 1, 1)
 
+    shell = None
     try:
         from kakaotalk_rpa.platform.win.ocr import (
             find_label_pos,
             find_vote_tab_pos_by_interpolation,
         )
 
-        shell = None
         if pid:
             shell = find_talkboard_shell_hwnd(pid, panel_hwnd, chat_hwnd=chat_hwnd)
         if not shell:
             shell = _top_level_eva_hwnd(panel_hwnd) or panel_hwnd
         ocr_pos = find_label_pos(shell, "투표", y_max_frac=0.15)
         if ocr_pos:
+            _remember_tab_pos("투표", ocr_pos, layout_rect)
             return ocr_pos[0], ocr_pos[1], "ocr_label"
         interp_pos = find_vote_tab_pos_by_interpolation(shell, y_max_frac=0.15)
         if interp_pos:
+            _remember_tab_pos("투표", interp_pos, layout_rect)
             return interp_pos[0], interp_pos[1], "ocr_interpolated"
     except Exception:
         pass
+
+    recalled = _recall_tab_pos("투표", layout_rect)
+    if recalled:
+        return recalled[0], recalled[1], "remembered_pos"
 
     from kakaotalk_rpa.platform.win.layout import (
         DEFAULT_VOTE_TAB_PIXEL,

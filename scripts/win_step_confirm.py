@@ -19,6 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from kakaotalk_rpa.console import ensure_utf8_stdout  # noqa: E402
+
+ensure_utf8_stdout()
+
 from kakaotalk_rpa.platform.win.steps_lock import (  # noqa: E402
     confirm_step,
     format_status,

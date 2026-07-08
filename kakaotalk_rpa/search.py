@@ -187,9 +187,15 @@ def _collect_all_result_labels(table: Any) -> List[tuple[Any, str]]:
 
 
 def _input_query_for_search(query: str) -> str:
-    """검색창 입력 — 화면처럼 짧은 접두어(쉼표 앞)로 검색."""
-    primary = query.split(",")[0].strip()
-    return primary if len(primary) >= 2 else query.strip()
+    """
+    검색창 입력 — 방 이름 전체를 그대로 검색어로 쓴다.
+
+    예전엔 쉼표 앞 짧은 접두어만 잘라 썼는데("🔥블로그, 클립, 티스토리🔥 ..."
+    → "🔥블로그"), 이런 짧은 접두어는 이름이 비슷한 다른 방과 겹쳐 검색
+    결과가 모호해지고 채팅창이 안 열리는 사례가 실측 확인됐다(2026-07-06
+    사용자 지적). 방 이름 전체를 넣으면 그 방만 정확히 걸러진다.
+    """
+    return query.strip()
 
 
 def _is_likely_room_title(label: str) -> bool:

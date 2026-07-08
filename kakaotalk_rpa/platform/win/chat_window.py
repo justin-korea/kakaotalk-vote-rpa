@@ -73,6 +73,9 @@ def find_chat_hwnd_fuzzy(pid: int, room_query: str) -> Optional[int]:
             continue
         if not win32gui.IsWindowVisible(h):
             continue
+        # 이름 검증: 라벨에 검색어가 부분 포함될 때만 후보로 인정
+        if needle not in text.strip():
+            continue
         try:
             right = win32gui.GetWindowRect(h)[2]
         except Exception:
@@ -82,35 +85,6 @@ def find_chat_hwnd_fuzzy(pid: int, room_query: str) -> Optional[int]:
         return None
     matches.sort(key=lambda x: -x[0])
     return matches[0][1]
-
-    needle = room_name.strip()
-    matches: list[int] = []
-    for hwnd, text in iter_win32_room_labels(pid):
-        if text.strip() != needle:
-            continue
-        if win32gui.GetClassName(hwnd) != "EVA_Window_Dblclk":
-            continue
-        if win32gui.IsWindowVisible(hwnd):
-            matches.append(hwnd)
-    if not matches:
-        return None
-    if len(matches) == 1:
-        return matches[0]
-    try:
-        fg = win32gui.GetForegroundWindow()
-        if fg in matches:
-            return fg
-    except Exception:
-        pass
-
-    def _right_edge(hwnd: int) -> int:
-        try:
-            return win32gui.GetWindowRect(hwnd)[2]
-        except Exception:
-            return 0
-
-    matches.sort(key=_right_edge, reverse=True)
-    return matches[0]
 
 
 def find_chat_window_element(

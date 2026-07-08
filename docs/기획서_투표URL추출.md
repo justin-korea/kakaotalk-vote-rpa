@@ -1,7 +1,18 @@
 # 카카오톡 오픈채팅 투표 URL 추출 — 기획서 (현재 구현 기준)
 
 > 이 문서는 **2026-07-06 기준 실제 코드 동작**을 분석해 정리한 것입니다. `docs/windows/RPA.md`(개발 가이드), `win_steps_lock.json`(단계 잠금 상태)와 함께 보세요.
-> 목적: 버그 수정 전 "현재 프로그램이 실제로 어떻게 동작하는지"를 정확히 파악하기 위한 기준 문서. 11절(알려진 이슈)이 버그 후보 목록입니다.
+> 목적: 새 대화(토큰 절약을 위한 세션 리셋)에서도 이 문서 하나만으로 지금까지의 설계·구현·버그 수정 이력을 빠르게 파악할 수 있게 하는 것.
+
+---
+
+## 0. 현재 상태 요약 (한눈에 보기)
+
+- **핵심 아이디어가 이번 세션에서 크게 바뀌었습니다.** Windows에서는 톡게시판 내용을 접근성 API(UIA/MSAA/IAccessible2)로 **전혀 읽을 수 없다**는 구조적 한계를 확인했고(11절 이슈 0), 이를 우회하기 위해 **OCR(화면 문자 인식)** 을 도입했습니다.
+- 단, "OCR로 URL 문자 자체를 읽는 것"은 오탐 시 URL이 통째로 깨지는 위험이 있어 **최후의 수단**으로만 씁니다. 대신 **닉네임→블로그ID 캐시(`blogger_cache.json`) + 1회 클릭 검증 + 매번 바뀌는 글번호만 OCR로 읽는 하이브리드 방식**이 URL 추출의 핵심 로직입니다(6절).
+- 댓글 전체를 놓치지 않고 훑는 "이전 댓글 보기 반복 클릭 + 배치별 스크롤" 로직, 방 하나가 끝나면 안전하게 톡게시판·채팅창을 닫는 로직, 실행 중간에 카카오톡이 죽어도(실측 5회+) 스크립트 전체가 죽지 않고 이어가는 재개형(resumable) 배치 처리까지 모두 구현되어 있습니다.
+- **`win_steps_lock.json`은 여전히 1·2단계만 `confirmed`** 상태입니다(10절) — 실제로는 3~8단계 로직도 이번 세션에서 상당히 안정화되었지만, 공식 "확정" 절차(`win_step_confirm.py`)는 아직 밟지 않았습니다. 새 대화에서 이 부분을 물어보면 "코드는 많이 개선됐지만 lock 파일 기준 공식 확정은 안 됨"이라고 답해야 정확합니다.
+- 가장 최근(이 세션 마지막) 수정: (a) 실제로는 판별에 쓰이지 않고 늘 0으로 찍혀 혼동만 주던 `공지목록_확인` 로그의 댓글수/참여상태 표시 삭제, (b) 텍스트로 정확히 찾은 투표 카드 좌표를 **무시하고** 좌표 추정(`row_index`)만 쓰던 버그 수정 — 이제 텍스트 매칭 좌표를 최우선으로 클릭합니다(11절 이슈 4 참고).
+- 이번 세션 후반부에 11절 "미해결" 목록 중 7건(#15, #18, #20, #21, #22, #23, #24, #25)을 코드로 수정했습니다 — 투표탭 검증 실패 무시, 부분성공 오보고, 이름검증 없는 폴백, URL 한글 조사 오염, `room_pause_sec` 기본값 불일치, 댓글 1개 종료조건, 죽은 코드, 로그 인코딩. 모두 정적 검토 기반 수정이라 **실기기 재실행으로 아직 검증하지 못했습니다** — 다음 실행 시 특히 #15(투표탭 status)와 #18(votes_requested/succeeded 필드)이 의도대로 동작하는지 확인이 필요합니다.
 
 ---
 
@@ -9,28 +20,29 @@
 
 | 항목 | 내용 |
 |------|------|
-| 입력 | `rooms.json`(방 목록 + 방별 투표 지정 규칙), `config.yaml`(타이밍) |
-| 처리 | 방 순차 접속 → 카카오톡 UI를 직접 조작(RPA)해 지정된 투표(들)만 열기 → 댓글 전체 로드 → URL 수집 |
-| 출력 | `vote_urls.json` + 날짜별 `vote_urls/YYYY-MM-DD.json`·`.txt` |
-| 방식 | **화면 자동화(RPA)** — Windows는 UI Automation(UIA) + Win32 API, macOS는 Accessibility Framework(AX). DB 직접 조회 방식(EDB 복호화)은 이전에 존재했으나 현재 코드베이스에서 제거됨(`db_run.py`, `kakaotalk_db/` 등 삭제 — git status 기준). |
+| 입력 | `rooms.json`(방 목록 + 방별 투표 지정 규칙), `config.yaml`(타이밍), `blogger_cache.json`(닉네임→블로그ID 캐시, 실행하면서 자동 축적) |
+| 처리 | 방 순차 접속 → 카카오톡 UI 직접 조작(RPA) → 지정된 투표(들)만 열기 → 이전 댓글 전체 로드(스크롤 포함) → 댓글별 링크를 **클릭+캐시 하이브리드**로 정확히 URL 추출 → 방 안전하게 정리 후 다음 방 |
+| 출력 | `vote_urls.json` + 날짜별 `vote_urls/YYYY-MM-DD.json`·`.txt` (중단 후 재실행 시 이미 끝난 방은 건너뜀) |
+| 방식 | **화면 자동화(RPA)** — Windows는 UI Automation(UIA) + Win32 API + **OCR**(`winocr`), macOS는 Accessibility Framework(AX, 텍스트 직접 읽기 가능). DB 직접 조회 방식(EDB 복호화)은 과거 존재했으나 삭제됨. |
 
 ---
 
-## 2. 실행 파이프라인 — 단일 경로로 정리됨
-
-> 2026-07-06: 과거에 존재하던 구형 단순 경로(`run.py` → `kakaotalk_rpa/vote_rpa.py`, `rooms.json` 설정을 무시하고 "첫 번째 행 클릭"만 하던 레거시)는 혼선을 없애기 위해 **삭제**했습니다. 이제 실행 경로는 아래 하나뿐입니다.
+## 2. 실행 파이프라인
 
 ```
 extract_votes.py
   └─ RoomRegistry.load(rooms.json)
   └─ VoteConfig.load(config.yaml)
-  └─ vote_extractor.extract_all_rooms(rooms, config)
-       └─ 방마다: focus_main_chat_list → vote_extractor.extract_room
-            └─ chat_harvest.extract_vote_urls_for_room (핵심 로직)
+  └─ vote_extractor.extract_all_rooms_resumable(rooms, config, output_path, force, on_progress)
+       └─ load_prior_room_results(output_path)  # 이전 실행 결과 로드 → (방이름,패턴) 키로 스킵 판단
+       └─ 방마다:
+            ├─ 이미 성공(status=ok, url_count>0) → 스킵, 이전 결과 그대로 재사용
+            ├─ focus_main_chat_list(pid) 실패 시 → pid 재탐색 1회 재시도, 그래도 실패면 이 방만 에러 기록하고 계속
+            ├─ extract_vote_urls_for_room (핵심 로직, chat_harvest.py)
+            └─ on_progress(현재까지 전체 결과) → extract_votes.py가 그때그때 vote_urls.json 저장 (중단돼도 안 잃음)
 ```
-- `rooms.json`에 등록된 방을 순회하며 **방별로 다른 투표 선택 규칙**(패턴/개수/날짜)을 적용.
-- 방별 투표 선택에 `select_vote_cards()` (`kakaotalk_rpa/chat_harvest.py:2204`)의 정교한 패턴·날짜 매칭 로직을 사용.
-- 결과를 날짜별로 그룹핑해 `vote_urls/YYYY-MM-DD.json|.txt`로 저장(`extract_votes.py:49-125`).
+- **재개 가능(resumable)**: `--restart` 플래그 없이 재실행하면 이전 결과 파일을 읽어 이미 끝난 방은 건너뜁니다. `rooms.json`은 **같은 방 이름이 여러 개(패턴만 다르게) 등록**될 수 있어(예: "네이버클립..." 방 4개 엔트리), 스킵 판단 키는 `(방 이름, title_patterns 정렬 튜플)` 조합입니다(`vote_extractor._room_progress_key`).
+- rooms.json 실측 8개 엔트리 중 5·6번째가 이름+패턴까지 완전히 동일한 중복으로 보입니다(데이터 입력 실수 가능성 — 아직 사용자에게 정리 여부를 확인하지 않음).
 
 ---
 
@@ -40,185 +52,115 @@ extract_votes.py
 
 ```json
 {
-  "rooms": [
-    {
-      "name": "🌿블로그, 클립 1포방🌿",
-      "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today" },
-      "verified": true,
-      "matched_label": "🌿블로그, 클립 1포방🌿",
-      "method": "ui_search",
-      "last_found_at": "2026-07-05T11:36:37+00:00"
-    }
-  ]
+  "name": "🌿블로그, 클립 1포방🌿",
+  "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today" }
 }
 ```
 
-`VoteSettings` 필드 (`kakaotalk_rpa/room_registry.py:44`):
+`VoteSettings` 필드 (`kakaotalk_rpa/room_registry.py`):
 
 | 필드 | 설명 |
 |------|------|
-| `title_patterns` | 제목에 포함되어야 할 고정 문자열 목록. **비어 있으면 최근 투표 1개만** (`effective_count()`가 강제로 1) |
+| `title_patterns` | 제목에 포함되어야 할 고정 문자열 목록. 비어 있으면 최근 투표 1개만 |
 | `count` | 열 투표 개수 (`title_patterns` 있을 때만 유효) |
-| `row_index` | (Windows) 텍스트를 못 읽을 때 N번째 행(0=맨 위) 강제 지정 |
+| `row_index` | (Windows) 텍스트를 못 읽을 때 N번째 행(0=맨 위) 강제 지정 — **텍스트 매칭 좌표를 찾을 수 있으면 이제 이 값보다 텍스트 좌표가 우선**(11절 이슈 4) |
 | `target_date` | `"07/06"` 또는 `"today"`/`"오늘"` — 지정 시 날짜로 행을 역산 |
-| `list_anchor_date` | 목록 맨 위 행의 날짜 수동 지정. 미지정 시 **`오늘+1일`로 자동 추정**(`infer_vote_list_top_date`, `room_registry.py:37`) |
-
-`target_date`가 있으면 `effective_row_index()`(`room_registry.py:77`)가 `(anchor - target).days`로 행 인덱스를 계산합니다. 즉 **"목록 맨 위는 항상 내일 투표"라는 가정**이 기본값입니다.
+| `list_anchor_date` | 목록 맨 위 행의 날짜 수동 지정. 미지정 시 `오늘+1일`로 자동 추정(`infer_vote_list_top_date`) — **이 가정이 실제와 다를 수 있음이 실측으로 확인됨**(맨 위 행이 오늘 날짜였던 사례, 11절 이슈 4) |
 
 ### 3-2. `config.yaml` — 공통 타이밍
+`comments.chat_scroll_rounds`(기본 18), `comments.vote_scroll_rounds`(기본 20), `comments.room_pause_sec`.
 
-```yaml
-app_name: KakaoTalk
-room_name: ""            # vote_rpa.py(구형 경로) 전용
-comments:
-  chat_scroll_rounds: 12
-  vote_scroll_rounds: 15
-  room_pause_sec: 0.5
+### 3-3. `blogger_cache.json` — 블로그ID→블로그ID 캐시 (신규, 실행 중 자동 축적)
+```json
+{ "kyudjr59": { "blog_id": "kyudjr59", "ocr_id": "kyudjr59", "last_seen": "..." } }
 ```
-`VoteConfig.load()`(`vote_extractor.py:24`)가 실제 사용하는 값. **주의**: `room_pause_sec`의 dataclass 기본값은 `0.5`(코드에서 직접 `VoteConfig()`를 생성할 때)이지만, YAML을 로드할 때 키가 없으면 `1.5`가 기본값으로 적용됩니다(`vote_extractor.py:33`) — 두 기본값이 서로 다릅니다.
+`kakaotalk_rpa/blogger_cache.py`의 `BloggerCache`가 관리. 최초 1회 링크를 클릭해 브라우저 주소창에서 정확히 확인한 `blog_id`를, 그 클릭을 유발한 순간 댓글 URL 텍스트에서 OCR이 읽었던 `ocr_id`와 함께 저장해두면, 같은 사람이 다음에 올린 글은 클릭 없이 `blog_id + OCR로 읽은 글번호(post_id)`만으로 URL을 재구성합니다(6절 상세).
 
-### 3-3. 좌표 보정 파일 (Windows)
+**2026-07-06 형식 단순화(사용자 결정)**: 도메인을 저장하지 않고 URL 재구성 시 항상 고정값(`FIXED_DOMAIN = "m.blog.naver.com"`)을 쓴다 — `m.blog.naver.com`과 `blog.naver.com`은 실제로 같은 글을 가리키고, 클립(`clip.naver.com`)·숏폼은 애초에 `_ALWAYS_CLICK_MARKERS`로 캐시 대상에서 제외돼 항상 클릭하므로 캐시가 다뤄야 하는 도메인은 사실상 하나뿐이라는 사용자 판단. `BloggerCache.remember()`는 방어적으로 도메인에 "blog"가 없으면(클립 등) 캐시에 저장하지 않는다.
 
-| 파일 | 용도 |
-|------|------|
-| `win_layout.json` | `chat_tab`, `first_room_row`, `chat_header_menu`, `vote_tab`, `vote_first_row`, `vote_second_row`, `talkboard_entry` 등 화면 좌표 보정값. `kakaotalk_rpa/platform/win/layout.py` |
-| `vote_tab_pos.json` | (구형/Mac) 톡게시판 패널 상대좌표 `y_from_top`/`x_fraction` |
-| `win_steps_lock.json` | 아래 10절 참고 — 단계별 개발/검증 상태 잠금 |
+**2026-07-07 매칭 기준 정정(이슈 60, 사용자 지적)**: 닉네임은 OCR 표기가 매번 다를 수 있어 신뢰할 수 없으므로 매칭에 쓰지 않는다 — `nickname` 필드를 없애고, 캐시 키 자체를 검증된 `blog_id`로 바꿨다. 조회는 오직 `find_by_url_id(id_text)` 하나만 쓰며, 댓글 URL에서 OCR로 읽은 id 후보를 이미 저장된 `blog_id`뿐 아니라 그 blog_id를 검증했던 당시의 `ocr_id`와도 대조(l/I/1·O/o/0 혼동 정규화 포함)한다 — 같은 사람의 글을 OCR이 이전과 비슷하게 잘못 읽어도 매칭될 수 있게 하기 위함. 기존 닉네임 키 형식의 항목도 `blog_id` 필드가 남아 있으면 그대로 인식된다(마이그레이션 불필요).
 
-좌표는 모두 **"카카오톡 창이 정해진 위치·크기에 있다"는 전제**로 % 또는 px 오프셋을 계산합니다. 전제 조건은 `win32_ui.compute_window_layouts()`가 강제하는 창 배치(4-2절)입니다.
+### 3-4. 좌표 보정 파일 (Windows)
+`win_layout.json`(탭·행 좌표), `win_steps_lock.json`(10절). 좌표는 모두 "카카오톡 창이 정해진 위치·크기에 있다"는 전제 — 배치 규칙은 4절.
 
 ---
 
 ## 4. 창 배치 규칙 (Windows)
 
-`extract_all_rooms()`가 시작 시 `prepare_kakaotalk_window(pid)`(`win32_ui.py`)를 호출해 화면을 강제 배치합니다.
-
 | 창 | 배치 |
 |----|------|
-| 카카오톡 메인 창 | 작업 영역 너비의 **1/3**(최소 400px), **화면 오른쪽 끝**에 붙임, 세로는 작업 영역 전체 |
-| 채팅방 창 | 고정 **500px** 너비, 메인 창과 **우측 정렬**(메인 창 왼쪽 일부를 가림) |
-| 톡게시판 셸 | 채팅창보다 **50px 더 좁게** 우측 정렬 (뒤의 채팅창 왼쪽 50px 노출) |
+| 카카오톡 메인 창 | 작업 영역 너비의 1/3(최소 400px), 화면 오른쪽 끝 |
+| 채팅방 창 | 고정 500px 너비, 메인 창과 우측 정렬 |
+| 톡게시판 셸 | 채팅창보다 50px 더 좁게 우측 정렬 |
 
-이후 모든 좌표 기반 클릭(헤더 메뉴, 투표 탭, 투표 행)은 이 배치를 전제로 합니다. **사용자가 창을 수동으로 옮기면 좌표 기반 클릭이 전부 어긋납니다.**
+**과거 버그(해결됨)**: `find_talkboard_shell_hwnd`가 애매한 경우 `chat_hwnd`를 셸로 잘못 반환 → 같은 창에 대해 `left = chat_hwnd.left - width`를 반복 적용해 톡게시판이 매 호출마다 왼쪽으로 누적 이동(화면 밖으로 드리프트)하던 문제. `shell_hwnd == chat_hwnd` 가드로 수정.
 
----
-
-## 5. 전체 흐름 (8단계 — `win_steps_lock.json` 기준)
-
-Windows 경로는 8단계로 나뉘어 개발/검증되고 있습니다 (각 단계에 `scripts/win_step_probe.py --step N`으로 개별 검증 가능).
-
-| 단계 | 이름 | 핵심 함수 | 확정 여부 |
-|----|------|-----------|:---:|
-| 1 | 카카오톡 실행·메인 창·채팅 탭 | `win32_ui.prepare_kakaotalk_window` | ✅ 확정 |
-| 2 | 채팅방 필터 검색 | `win32_ui.fill_chat_filter` | ✅ 확정 |
-| 3 | 채팅방 메뉴 → ↓×3 → 톡게시판 선택 | `chat_harvest.enter_talkboard_via_menu` | ❌ 미확정 |
-| 4 | 톡게시판 창 + 공지 목록(첫 화면) 확인 | `chat_harvest.verify_talkboard_notice_screen` | ❌ 미확정 |
-| 5 | 투표 탭 진입 | `talkboard.ensure_talkboard_vote_tab_win` | ❌ 미확정 |
-| 6 | 투표 카드 선택 | `talkboard.click_talkboard_vote_title_win` | ❌ 미확정 |
-| 7 | 투표 상세 · 이전 댓글 보기 | `chat_harvest.load_comments_and_harvest_urls` | ❌ 미확정 (frozen 대상 파일 없음) |
-| 8 | 댓글 URL 수집 | `chat_harvest._collect_urls_from_root` | ❌ 미확정 (frozen 대상 파일 없음) |
-
-**→ 즉, 현재 "안정적으로 검증됨"이라고 코드/도구가 보증하는 범위는 1~2단계뿐입니다. 3단계 이후는 실행할 때마다 결과가 달라질 수 있는 개발 중 상태입니다.** (10절에서 상세)
-
-### 5-1. 단계별 상세 로직
-
-**STEP 1~2 (방 진입)**
-1. 채팅 탭 활성화 확인 (`is_chat_tab_active`)
-2. Ctrl+F로 채팅방 필터 검색창 열기 → 방 이름(쉼표 앞 짧은 토큰) 입력
-3. 필터 결과에서 Win32 창 텍스트로 방을 찾으면 더블클릭, 못 찾으면 좌표 기반 폴백(`open_room_via_chat_filter`, 4단계 폴백 체인)
-
-**STEP 3 (톡게시판 진입, `enter_talkboard_via_menu`)**
-1. 채팅창 hwnd 확보 → 포커스
-2. **이미 열려있는 투표 상세가 지정 투표와 일치하면** 메뉴 진입을 생략하고 그대로 재사용 (`_reconcile_wrong_vote_detail_before_menu`)
-3. 기존에 열린(다른) 톡게시판이 있으면 Esc로 닫기
-4. (Windows 지름길) 캘리브레이션된 "톡게시판 바로가기" 좌표를 먼저 클릭 시도 → 성공하면 메뉴 생략
-5. 실패 시 채팅창 오른쪽 위 삼선(≡) 메뉴 클릭 → 커서를 메뉴 밖으로 이동 → **↓×3 + Enter**로 "톡게시판" 선택 (드롭다운 순서: URL 복사 → 채팅방 서랍 → **톡게시판** → …)
-
-**STEP 4 (공지 목록 확인, `verify_talkboard_notice_screen`)**
-- 톡게시판 패널(`MoimFeedView` 등 Win32 창) 탐지 → 화면에 공지 마커(댓글수/읽음 등) 또는 투표 마커(참여완료/미완료)가 나타날 때까지 폴링 → "공지 탭 첫 화면"인지 판별.
-
-**STEP 5 (투표 탭 진입, `_click_talkboard_vote_tab` → Windows: `ensure_talkboard_vote_tab_win`)**
-- 톡게시판 상단 탭 순서: 공지(1) · 일정(2) · **투표(3)** · 퀴즈(4)
-- 캘리브레이션 좌표 클릭 → 검증(공지 마커 감소 + 투표 제목 등장) → 실패 시 좌우 탭 이동으로 새로고침 재시도.
-- **클릭 시도 자체가 실패해도(`verified=False`) 함수는 에러로 중단하지 않고 다음 단계로 계속 진행**합니다(로그만 남김) — 11절 참고.
-
-**STEP 6 (투표 카드 선택)**
-- 텍스트를 읽을 수 있으면 제목/날짜/패턴으로 매칭(`select_vote_cards`).
-- 텍스트를 못 읽으면(`__row_N` placeholder) `row_index`(또는 날짜 역산 인덱스)로 좌표 클릭. 예상 행이 틀렸을 가능성에 대비해 **인접 행(±1, ±2, +3)까지 최대 5개 후보 × 3가지 클릭 방식**을 시도하고, 상세 화면의 날짜가 `target_date`와 다르면 뒤로가기 후 다음 후보를 시도.
-
-**STEP 7~8 (이전 댓글 로드 + URL 수집, `load_comments_and_harvest_urls`)**
-- 투표 상세 화면 상단의 **「이전 댓글 보기」** 버튼을 반복 클릭 (최대 `MAX_PREV_COMMENT_CLICKS=30`회).
-- 카카오톡 AX/UIA는 **가상 스크롤**이라 클릭마다 새로 불러온 배치만 트리에 노출되므로, **클릭 직후 즉시 여러 번(0.3s/0.12s/0.1s 간격) 스냅샷을 찍어 누적**해야 전체 URL을 놓치지 않음.
-- 종료 조건: **(a) 버튼이 4회 연속 안 보이거나, (b) 댓글 순번 `1`이 보이고 동시에 버튼도 사라짐** — 둘 중 하나만 만족하면 계속 진행.
-- URL은 `AXLink`/`AXURL` 요소와 일반 텍스트 정규식 매칭을 합쳐 수집 후, 소문자 기준 중복 제거·트래킹 도메인 제외·말줄임 URL 제외 필터링(`_filter_urls`).
-
-**투표 간 이동**: 상세 → Esc로 목록 복귀 → 다음 투표 클릭. 목록 복귀가 실패하면 `open_talkboard_vote_tab()`을 통째로 재호출(톡게시판 재진입).
-
-**방 간 이동**: `extract_all_rooms()`가 매 방마다 `focus_main_chat_list()` 호출 후 다음 방 처리. 톡게시판 창을 명시적으로 닫는 코드는 없고, 다음 방 진입 시 `enter_talkboard_via_menu`의 "기존 톡게시판 닫기" 로직이 대신 처리.
+**과거 버그(해결됨)**: 리사이즈 후 커스텀 렌더링 영역이 다시 그려지지 않아 검은 화면으로 남는 문제 → `_force_repaint()`(1px 축소 후 복원 트릭)를 `_panel_texts()`에 중앙화.
 
 ---
 
-## 6. URL 추출 규칙
+## 5. 전체 흐름
 
-| 계층 | 파일 | 역할 |
-|------|------|------|
-| 범용 정규식 | `kakaotalk_rpa/url_extractor.py` | `http(s)://` 또는 `www.` 패턴, 트레일링 구두점 제거, 소문자 기준 중복 제거 |
-| 카카오 특화 필터 | `kakaotalk_rpa/chat_harvest.py:_filter_urls`, `SKIP_URL_PARTS` | 네이버/티스토리 도메인만 프로토콜 보정, 카카오 트래킹 도메인(`cloudfront.net/contract/track` 등) 제외, 말줄임(`…`/`...`) URL 제외 |
+### STEP 1~2 (방 진입)
+Ctrl+F 필터 검색 → 방 이름 입력 → Win32 텍스트 매칭 더블클릭 (실패 시 좌표 폴백).
 
-두 필터링 로직이 서로 다른 모듈에 나뉘어 있고 일부 기능(구두점/말줄임 제거)이 중복 구현되어 있습니다.
+### STEP 3 (톡게시판 진입)
+채팅창 헤더 메뉴 → ↓×3 + Enter로 "톡게시판" 선택. 이미 열려있는 투표 상세가 지정 투표와 일치하면 메뉴 진입 자체를 생략.
+
+### STEP 4 (공지 목록 확인)
+톡게시판 패널 탐지 → Win32/UIA로 텍스트 2개 이하만 읽히면(=내용 없음) **OCR로 보충**해서 화면 상태 판별. **로그에서 `공지목록_확인` 항목은 삭제됨** — 댓글수/참여상태 표시가 실제 판별 로직(`notice_ok`)에는 전혀 쓰이지 않으면서 늘 0으로 찍혀 혼동만 줬기 때문(2026-07-06).
+
+### STEP 5 (투표 탭 진입)
+공지(1)·일정(2)·**투표(3)**·퀴즈(4) 탭 중 "투표" 클릭. OCR로 "투표" 라벨을 직접 찾아 클릭(정적 캘리브레이션은 폴백). "투표" 탭 글자만 유독 OCR이 잘 못 읽는 경우가 있어, 공지/퀴즈 탭 위치로 3번째(투표) 위치를 보간 계산하는 보조 로직(`find_vote_tab_pos_by_interpolation`)도 있음.
+
+### STEP 6 (투표 카드 선택)
+1. `list_talkboard_votes` — UIA/Win32/OCR로 읽은 텍스트에서 날짜·패턴에 맞는 투표 제목과 **그 제목의 실제 화면 좌표**를 함께 찾음(`select_vote_cards`).
+2. `click_talkboard_vote_title_win`이 클릭을 실행 — **텍스트로 찾은 실제 좌표(`click_pos`)가 있으면 최우선으로 시도**하고, 없을 때만 `row_index` 기하 추정(`resolve_vote_row_click_pos`/`_vote_row_geometry`)으로 폴백(2026-07-06 수정, 이슈 4 참고).
+3. 상세 화면이 열리면 날짜가 `target_date_labels`와 일치하는지 검증 → 불일치면 뒤로가기 후 다음 후보(인접 행 ±1,±2,+3) 시도.
+
+### STEP 7~8 (이전 댓글 로드 + URL 수집, `load_comments_and_harvest_urls_via_click`)
+- **2026-07-06 재구성(사용자 지적)**: 예전엔 「이전 댓글 보기」 클릭마다 즉시 화면을 훑었는데, 이 버튼이 아직 남아 있는(=전체 이력을 다 못 불러온) 상태에서 바로 링크를 클릭/추출해버리는 문제가 있었다. 지금은 두 단계로 분리:
+  1. **1단계(로드 전용)**: 「이전 댓글 보기」가 더 이상 없을 때까지 최대 `MAX_PREV_COMMENT_CLICKS=30`회 반복 클릭만 한다. 이 단계에서는 링크를 훑지 않는다.
+  2. **2단계(훑기 전용)**: 버튼이 사라지면(=전체 로드 완료) 맨 위(가장 오래된 글)까지 스크롤해 처음 글이 상단에 오게 만든 뒤, 그 지점부터 **배치마다 최대 8번(`scroll_steps_per_batch`) 스크롤**하며 화면에 보이는 링크를 전부 훑는 과정(`harvest_batch_with_scroll`)을 새 URL·순번이 더 이상 안 나올 때까지 반복한다.
+- 완전 커버리지를 강제 보장할 수는 없어(가상 스크롤이라 안 보이면 못 읽음), **댓글 순번(OCR로 읽은 숫자)을 참고용 커버리지 지표**로만 사용합니다 — 순번은 OCR 오독·중복·누락이 있을 수 있다는 전제하에, 연속 3회 이상 새 순번이 안 보이면 배치를 조기 종료하고 마지막에 `seq_gaps`(비어 보이는 구간)를 결과에 남겨 사후 점검할 수 있게 합니다.
+- **2026-07-06 중복 클릭 방지(사용자 지적)**: 가상 스크롤이 정확히 한 배치만큼 넘어가지 않아 같은 댓글 줄이 다시 화면에 보이는 경우가 있어, 이미 처리한 (닉네임, OCR 원문) 조합을 `processed_rows`에 기억해 두 번째부터는 클릭·캐시 조회 자체를 하지 않고 건너뛴다 — URL이 확정되기 전(클릭 전)에 걸러내야 불필요한 재클릭(느리고 신뢰도 낮은 동작)을 막을 수 있다.
+- **URL 확정 방식(하이브리드, 핵심 로직)** — **2026-07-07 매칭 기준을 닉네임 → ID 대 ID로 정정(이슈 60)**, 닉네임은 OCR 표기가 매번 달라 신뢰할 수 없다는 사용자 지적에 따름:
+  1. 댓글의 URL 텍스트에서 OCR로 읽은 blog_id 후보(`_extract_url_blog_id`)를, 캐시(`blogger_cache.json`)에 이미 저장된 검증된 `blog_id` 또는 그 검증 당시 OCR이 읽었던 `ocr_id`와 대조(`find_by_url_id`, l/I/1·O/o/0 혼동 정규화 포함)해 조회.
+  2. 캐시에서 찾았고, `naver.me/...`나 `m.naver.com/shorts/...` 형태가 **아니면**(`_must_click_url_text`가 이런 URL은 항상 클릭 강제) → 그 댓글에서 보이는 단어 중 **정확히 12자리 숫자**(`_POST_ID_LEN=12`, 실측상 네이버 postId 길이)인 단어를 찾아 캐시된 `blog_id` + 그 숫자로 URL을 즉시 재구성(`_extract_trailing_post_id` — 단어 단위로 검사해 blogId 자릿수와 postId 자릿수가 섞여 붙는 오류를 방지, 과거엔 문자열 전체를 합친 뒤 정규식으로 뽑아 자릿수가 섞이는 버그가 있었음).
+  3. 캐시에 없거나 12자리 숫자를 못 찾거나 강제-클릭 대상이면 → 전용 브라우저 창(`link_resolver.open_dedicated_browser_window`, 사용자의 실제 브라우저 탭은 건드리지 않음)에서 실제로 링크를 클릭하고 **주소창 값(UIA, 100% 정확)** 을 읽어 URL 확정(`click_link_and_resolve_url`) → 성공하면 `blogger_cache.remember(resolved_url, ocr_id=클릭_전_OCR_id후보)`로 캐시에 저장해 다음부터는 클릭 없이 재구성 가능.
+  4. OCR로 직접 읽은 URL 텍스트도 보조로 수집하되(`_collect_urls_from_root`), 도메인 부분의 흔한 OCR 오탈자(`bloq`/`bIoq`→`blog` 등, `_DOMAIN_OCR_FIXES`)만 보정 — 경로/쿼리 부분은 사용자가 임의로 정한 문자열이라 보정하지 않음(문자 하나 틀리면 그대로 오류로 남음, 최후 수단이라는 원칙).
+
+**투표 간 이동**: 상세 → 목록 복귀 실패 시 톡게시판 재진입(`_ensure_on_vote_list`).
+
+**방 정리(`_close_room_after_extraction`, 2026-07-06 신규)**: 한 방의 추출이 끝나면(성공/실패 모든 종료 경로에서) 톡게시판 셸과 채팅창을 `WM_CLOSE`로 안전하게 닫습니다(포커스 스틸링·키 입력 없음 — 창의 X 버튼을 누르는 것과 동일). 다음 방 진입 시 "이미 열려 있는 톡게시판을 정리"하는 경로(Esc 연타 등 위험한 경로)를 아예 타지 않게 해, 그 경로에서 반복 관측되던 카카오톡 크래시를 예방하기 위한 조치.
 
 ---
 
-## 7. 방 찾기 로직 — 두 가지 매칭 정책이 공존
+## 6. URL 추출 규칙 — 정확도 우선순위
 
-| 모듈 | 매칭 방식 |
-|------|-----------|
-| `room_finder.py` (채팅 목록 직접 탐색) | **완전 일치만** 허용 (`label.strip() == room_name`) |
-| `search.py` (Ctrl+F 검색 폴백) | **느슨한 부분 문자열 매칭** (`_query_match` — 양방향 포함, 이모지 제거 후 재시도) |
+| 우선순위 | 방법 | 정확도 | 속도 |
+|---|---|---|---|
+| 1 | 브라우저 주소창 읽기(UIA, 클릭 필요) | 100% | 느림(클릭+대기) |
+| 2 | 캐시된 blog_id + OCR 12자리 숫자(post_id) 재구성 | 매우 높음(숫자만 OCR) | 빠름 |
+| 3 | 톡게시판 화면 텍스트를 OCR로 직접 읽기 | 낮음(문자 하나 오류로 URL 전체 깨짐) | 빠름 — **최후의 수단** |
 
-즉 같은 "방 찾기" 기능인데 **1차 경로(목록)는 엄격, 2차 폴백(검색)은 느슨**합니다. 검색 폴백으로 넘어가는 상황(목록에 없거나 스크롤로 못 찾음)에서 이름이 비슷한 여러 방이 있으면 잘못된 방을 열 가능성이 있습니다.
+**항상 클릭 강제 대상**(캐시 재구성 금지, `_ALWAYS_CLICK_MARKERS`): `naver.me/...`(단축 URL), `m.naver.com/shorts/...`(클립) — 끝의 값이 사용자 고유 ID가 아니라 콘텐츠마다 랜덤/개별적이라 캐시로 재구성할 수 없음.
+
+**캐시 재구성 가능 URL 형태**: 경로형 `https://{domain}/{blogId}/{postId}`, 쿼리형 `https://m.blog.naver.com/PostView.naver?blogId={blogId}&logNo={postId}` (blogId가 곧 사용자 ID) — `blogger_cache.parse_naver_url`이 두 형태 모두 지원. 캐시에는 `blog_id`/`ocr_id`만 저장하고(닉네임은 매칭에 쓰지 않음, 이슈 60), 재구성 시 `domain`은 항상 고정값(`m.blog.naver.com`)을 쓴다(2026-07-06 사용자 결정 — `blog.naver.com`도 같은 글을 가리키므로 구분 불필요). `remember()`는 clip 도메인은 저장하지 않는다.
+
+일반 URL 정규식(`url_extractor.py`)·카카오 특화 필터(`_filter_urls`, 트래킹 도메인 제외·말줄임 제외)는 기존과 동일.
 
 ---
 
-## 8. 출력 형식
+## 7. 방 찾기 로직 — 두 가지 매칭 정책이 공존 (변경 없음)
 
-### `vote_urls.json`
-```json
-{
-  "extracted_at": "2026-07-06T...Z",
-  "room_count": 4,
-  "total_urls": 84,
-  "dates": ["2026-07-06", "2026-07-05"],
-  "by_date": { "2026-07-06": { "url_count": 40, "urls": ["..."] } },
-  "rooms": [
-    {
-      "name": "🌿블로그, 클립 1포방🌿",
-      "status": "ok",
-      "method": "talkboard",
-      "url_count": 21,
-      "votes": [
-        { "vote_title": "Q. 07/06 일요일 공감&투표", "url_count": 21, "urls": ["..."],
-          "prev_comment_clicks": 3, "min_seq_seen": 1, "date": "2026-07-06" }
-      ],
-      "steps": [ { "step": "...", "ok": true, "channel": "ax", "detail": "..." } ]
-    }
-  ]
-}
-```
-### 날짜별 파일 (`extract_votes.py:101`)
-`-o vote_urls.json` 지정 시 `vote_urls/2026-07-06.json`, `vote_urls/2026-07-06.txt`로 날짜별 분리 저장. 투표 제목의 `MM/DD`를 파싱해 날짜를 결정하고(`vote_date_key`), 날짜가 없거나 파싱 실패 시 실행일로 대체. 같은 URL은 같은 날짜 버킷 안에서만 중복 제거.
+`room_finder.py`(완전 일치) vs `search.py`(느슨한 부분 매칭). 검색 폴백에서 이름이 비슷한 방이 여럿이면 오검색 가능성 있음 — 미해결.
 
-### 단계 로그 (`steps`)
-모든 단계는 `StepLog`(`chat_harvest.py:125`)를 통해 `[단계] OK|FAIL | 수행방식 | 단계명 | 상세` 형식으로 콘솔 출력되고 결과 JSON의 `steps`에도 동일 구조로 저장됩니다.
+---
 
-| channel | 의미 |
-|---------|------|
-| `ax` | Accessibility/UIA로 UI 트리·속성 조회, Press |
-| `mouse` | 화면 좌표로 마우스 이동·클릭·휠 |
-| `ax+mouse` | AX/UIA로 위치 파악 후 마우스 클릭 |
-| `applescript` | (Mac) System Events |
-| `keyboard` | 방향키/Enter/Esc 등 |
-| `logic` | 설정·패턴 매칭 (화면 조작 없음) |
+## 8. 출력 형식 (변경 없음, 재개 실행 관련 필드만 추가)
+
+`RoomExtractResult`에 `title_patterns` 필드 추가(재개 판단용 복합 키). 그 외 `vote_urls.json` 구조는 기존과 동일.
 
 ---
 
@@ -227,78 +169,212 @@ Windows 경로는 8단계로 나뉘어 개발/검증되고 있습니다 (각 단
 ```
 kakaotalk_rpa/
 ├── platform/
-│   ├── base.py        # AXNode, AccessibilityError, 역할 상수 (플랫폼 공통 타입)
-│   ├── loader.py       # KAKAOTALK_PLATFORM 환경변수 또는 sys.platform으로 mac|win 결정 (lru_cache, 런타임 전환 불가)
-│   ├── keys.py         # OS별 가상 키코드 매핑
-│   ├── mac/ax.py        # macOS Accessibility Framework 구현
+│   ├── base.py, loader.py, keys.py
+│   ├── mac/ax.py
 │   └── win/
-│       ├── ax.py         # UIA 우선 + Win32(HWND) 폴백 하이브리드
-│       ├── chat_window.py # 채팅창 HWND 탐색·포커스·헤더 메뉴
-│       ├── layout.py      # win_layout.json 좌표 보정 관리
-│       ├── talkboard.py   # 톡게시판 패널·탭·투표 행 선택 (최대 규모, ~1200줄)
-│       ├── ocr.py         # Windows 내장 OCR 캡처·판독 (2026-07-06 추가 — 아래 0번 이슈 참고)
-│       ├── steps_lock.py  # win_steps_lock.json 단계 잠금 게이트
-│       └── win32_ui.py    # 창 배치·필터 검색·EVA 라벨 열거
-├── ax.py                # get_ax_module() 재바인딩 파사드 (mac/win 함수를 동일 이름으로 re-export)
-├── chat_harvest.py       # 톡게시판·투표·URL 핵심 로직 (OS 공통, 3120줄)
-├── room_finder.py / search.py  # 방 찾기 (목록/검색)
-├── room_registry.py      # rooms.json 스키마
-├── url_extractor.py      # URL 정규식
-└── vote_extractor.py     # rooms.json 순회 → chat_harvest 호출 (유일한 실행 경로)
+│       ├── ax.py              # UIA + Win32 하이브리드
+│       ├── chat_window.py     # 채팅창 HWND·헤더 메뉴
+│       ├── layout.py          # win_layout.json 좌표 보정
+│       ├── talkboard.py       # 톡게시판 패널·탭·투표 행 (최대 규모)
+│       ├── ocr.py             # ★신규 — Windows 내장 OCR 캡처·판독(3배 업스케일, 행별 좌표 그룹핑)
+│       ├── link_resolver.py   # ★신규 — 전용 브라우저 창 + 주소창 UIA 읽기로 클릭 URL 100% 확정
+│       ├── steps_lock.py
+│       └── win32_ui.py        # 창 배치·필터 검색·강제 리페인트(_force_repaint)
+├── ax.py
+├── blogger_cache.py           # ★신규 — 닉네임→(도메인,블로그ID) 캐시
+├── chat_harvest.py             # 톡게시판·투표·URL 핵심 로직 (가장 크고 계속 성장 중)
+├── room_finder.py / search.py
+├── room_registry.py
+├── url_extractor.py
+└── vote_extractor.py          # rooms.json 순회, 재개형(resumable) 배치 처리
 ```
 
-`ax.py`는 mac/win 양쪽 구현이 **동일한 함수 시그니처**를 가진다는 전제로 60개 이상의 함수를 그대로 재노출합니다. 한쪽 구현만 시그니처가 바뀌면 호출부가 조용히 깨질 수 있는 구조입니다.
+`run.py`, `kakaotalk_rpa/vote_rpa.py`(구형 단순 경로), `kakaotalk_db/`(DB 직접 조회 방식)는 삭제되어 이제 위 트리가 전체 실행 경로입니다.
 
 ---
 
 ## 10. 개발/검증 상태 — `win_steps_lock.json`
 
-Windows 경로는 단계별로 "확정(frozen)" 여부를 `win_steps_lock.json`에 기록하며, `steps_lock.check_prerequisites()`가 이전 단계 미확정 시 다음 단계 실행을 막는 게이트 역할을 합니다(`--force`로 우회 가능).
-
-```json
-{ "version": 2, "confirmed": [1, 2], ... }
-```
-
-**현재 1·2단계만 확정, 3~8단계는 미확정.** 7·8단계는 `frozen: []`로 아직 어떤 파일도 "이 로직 건드리지 마세요" 대상으로 지정되지 않아, 이전 댓글 로드·URL 수집 로직 전체가 여전히 실험 중임을 시사합니다.
-
-**주의**: `chat_harvest.py`의 3·4단계 함수(`enter_talkboard_via_menu`, `verify_talkboard_notice_screen`)에는 이미 "win_steps_lock.json 확정 후 변경하지 마세요"라는 코드 주석이 붙어 있는데, 정작 lock 파일의 `confirmed`에는 3·4가 없습니다. **코드 주석과 lock 파일 상태가 어긋나 있음** — 실제로 확정 절차(`win_step_confirm.py --step 3`)를 아직 안 밟았거나, 밟았다가 재작업을 위해 해제(`unconfirm_from`)했을 가능성.
-
-### 수동 검증 로그로 확인되는 현재 실패 지점
-`win_step_4.txt`, `win_step_5.txt` (2026-07 초 실행 기록):
-- **4단계 실패 사례**: 톡게시판 패널(`MoimFeedView`)은 감지했지만 화면 판별 결과 `screen='unknown'`, `on_notice_tab=False`, 댓글수=0, 참여상태=0 → `공지 목록(첫 화면)이 아님 — 투표 탭이거나 미로딩` 에러.
-- **5단계 실패 사례**: 4단계가 `채팅창 HWND 갱신 실패`로 에러를 반환해 5단계 자체가 시작도 못 하고 중단.
-- `step2_probe.txt`는 `win_step_2.txt`와 달리 같은 2단계에서 "Win32 매칭 없음 → 좌표 클릭 폴백"으로 다른 결과가 남아 있어, **동일 단계의 재현성이 실행마다 다를 수 있음**을 보여줍니다.
-- `talkboard_test_run.txt`: 참조하는 `test_talkboard.py`가 실제로는 존재하지 않아(삭제됨) 스크립트 실행 자체가 실패한 기록.
-- `open_tb_run.txt`: 콘솔 인코딩 불일치로 로그 전체가 mojibake(깨진 텍스트)로 저장됨 — 최소 1개 스텝이 `FAIL`(본문 읽기 관련으로 추정)이었던 것만 판독 가능.
+**여전히 1·2단계만 `confirmed`.** 3~8단계는 이번 세션에서 OCR 도입·좌표 버그 수정·크래시 대응 등으로 실질적으로 크게 개선됐지만, `win_step_confirm.py --step N` 절차를 아직 밟지 않아 lock 파일상으로는 미확정 상태 그대로입니다. 코드 실측 안정성과 lock 파일 상태 사이에 괴리가 있다는 점을 새 대화에서도 인지하고 있어야 합니다.
 
 ---
 
-## 11. 알려진 이슈 / 버그 후보 (우선순위 순)
+## 11. 알려진 이슈 / 이번 세션 수정 이력 (우선순위·시간순 혼합)
 
-버그 수정 작업 시작점으로 삼을 수 있는 목록입니다. "확인 필요"는 실제 실행으로 재현 확인이 필요한 항목입니다.
+### ✅ 해결됨
 
-0. **[✅ 2026-07-06 수정 완료] 톡게시판 패널 내용이 Windows에서 구조적으로 읽히지 않음** — 실제 실행 중인 카카오톡(PID 2340)에 대해 라이브로 재현·검증했습니다.
-   - `talkboard_screen_state_win`/`_panel_texts`(`talkboard.py:118`)가 톡게시판 패널(`MoimFeedView`, hwnd)에서 텍스트를 하나도 못 읽어 `screen='unknown'`, `comment_hits=0`이 나오는 것을 라이브로 재현.
-   - 원인 조사: UIA 컨트롤 뷰·raw 뷰 모두 자식 요소가 스크롤바(`_EVA_CustomScrollCtrl`) 1개뿐이고, Win32 `EnumChildWindows`도 동일하게 자식이 없으며, 패널 위에서 Ctrl+A/Ctrl+C를 보내도 클립보드에 아무 텍스트도 잡히지 않고, KakaoTalk·Python 프로세스의 무결성 수준(integrity level)도 동일(권한 문제 아님)함을 모두 확인.
-   - 동시에 화면 스크린샷을 찍어보면 "07/06 월요일 공감&투표", "댓글 92" 등 내용이 **화면에는 명확히 보임** — 즉 카카오톡이 이 화면(톡게시판 공지/투표 피드)을 **접근성 API를 전혀 구현하지 않는 커스텀 렌더링(자체 EVA 프레임워크의 GDI/Direct2D 그리기)** 으로 그리고 있어서, UI Automation·Win32 텍스트·클립보드 중 **어떤 방법으로도 텍스트를 읽어낼 수 없는 구조적 한계**입니다.
-   - **영향 범위**: `verify_talkboard_notice_screen`(4단계), `_click_talkboard_vote_tab`/탭 검증(5단계), `list_talkboard_votes`/`select_vote_cards`(6단계 텍스트 매칭 경로), `talkboard_screen_state_win` 기반 날짜 검증(6단계), 그리고 최종 목표인 댓글 URL 수집(`_collect_urls_from_root`, 7~8단계)까지 — **텍스트 판독에 의존하는 모든 단계가 근본적으로 막혀 있습니다.** `win_steps_lock.json`에서 3~8단계가 한 번도 확정되지 못한 이유가 바로 이것으로 보입니다.
-   - **부수적으로 발견한 별도 버그**: 현재 투표 탭 클릭 좌표(`VOTE_TAB_X_FRACTION=0.625`, `win_layout.json`의 `vote_tab.x_px=312`)는 패널 폭의 62.5% 지점을 클릭하는데, 실제 화면을 보면 공지/일정/투표/퀴즈 탭은 패널 **왼쪽에 좁게 모여** 있어(스크린샷 기준 대략 패널 폭의 5~35% 구간) 이 좌표로는 투표 탭이 아니라 빈 콘텐츠 영역을 클릭하게 됩니다. 좌표 재보정이 필요하지만, 위 구조적 문제가 해결되지 않으면 탭 전환에 성공해도 결과를 검증/판독할 수 없습니다.
-   - **수정 내용 (OCR 도입, 사용자 결정)**: `kakaotalk_rpa/platform/win/ocr.py` 신규 — Windows 내장 OCR(`winocr` 패키지, `Windows.Media.Ocr` 래퍼)로 hwnd 영역을 캡처해 줄/단어 단위 텍스트+좌표를 얻는다. `talkboard.py`의 `_panel_texts()`가 Win32/UIA로 읽은 텍스트가 2개 이하(=패널 라벨·방 이름뿐, 즉 "내용 없음")일 때만 OCR로 보충하도록 연결 — 이 함수 하나에 `talkboard_screen_state_win`, `is_on_notice_tab_win`, `is_on_vote_tab_win`, `vote_detail_open_win`, `panel_tab_signature_win`, `list_talkboard_votes` 등이 전부 의존하므로 한 번에 복구됨. 탭 클릭 좌표(`resolve_vote_tab_click_pos`/`resolve_notice_tab_click_pos`)도 정적 좌표 대신 **OCR로 "투표"/"공지" 라벨을 직접 찾아 클릭**하도록 변경(정적 캘리브레이션은 폴백으로만 유지) — 이걸로 부수 발견한 좌표 불일치 문제도 같이 해결됨.
-   - **라이브 검증 결과**: `scripts/win_step_probe.py --step 4 --click`이 처음으로 `screen='notice'`, `on_notice_tab=True`로 성공. 이전에는 `screen='unknown'`으로 항상 실패했음.
-   - **남은 제약**: OCR은 완벽하지 않음(실측: "댓글"→"닷글" 오인식). 화면 상태 판별용 마커 매칭(`_count_notice_list_markers` 등)은 오탐에 비교적 강하지만, 7~8단계(댓글 URL 자체를 문자 단위로 정확히 읽어야 함)에는 별도의 정확도 검증/보정 작업이 추가로 필요 — 이번 수정은 3~6단계(화면 판별·탭 전환·투표 선택) 범위이고, 댓글 URL 추출(7~8단계)에 OCR을 연결하는 작업은 아직 하지 않음. 성능 측면에서 OCR은 Win32/UIA 텍스트 읽기보다 느려(수백 ms) 짧은 TTL 캐시(`ocr.py`의 `_CACHE_TTL_SEC=0.35`)를 뒀다.
-1. **[재현됨, 조사 필요] 기존 톡게시판을 닫은 직후 채팅창 HWND를 잃어버림** — `enter_talkboard_via_menu`가 이전에 열려 있던 톡게시판을 `_close_talkboard_if_open()`(Esc 반복)으로 닫은 뒤, `_refresh_chat_hwnd()`(`chat_harvest.py:1669`)의 3단계 폴백(퍼지 매치→`find_chat_root`→`open_room_window` 재오픈)이 모두 실패해 `"채팅창 HWND 갱신 실패"`로 전체가 중단되는 사례를 라이브로 재현(`scripts/win_step_probe.py --step 5 --click`). 다만 이번 재현 도중 카카오톡 프로세스 자체가 재시작되는 현상도 함께 관측되어(반복적인 자동화 클릭/Esc 부하가 원인으로 추정), **이 특정 재현이 순수한 로직 버그인지 프로세스 불안정성 때문인지 명확히 분리하지 못했습니다.** 과거 로그(`win_step_5.txt`)에도 동일 오류가 남아 있어 로직 버그 자체는 존재하는 것으로 보이나, 원인 확정을 위해 좀 더 신중한(간격을 둔) 재현이 필요합니다. **다음 우선순위 후보.**
-2. **투표 탭 클릭 검증 실패를 무시하고 계속 진행** — `open_talkboard_vote_tab()`(`chat_harvest.py:2075-2081`)은 탭 전환 검증(`verified`)이 실패해도 에러로 중단하지 않고 다음 단계(목록 조회)로 넘어갑니다. 공지 탭에 남아있는 채로 "투표 목록"을 긁어 잘못된 데이터를 반환할 위험.
-3. **"목록 맨 위 = 내일 투표" 하드코딩 가정** — `infer_vote_list_top_date()`(`room_registry.py:37`)이 `target_date` 기반 행 인덱스 계산의 기준입니다. 방 운영자가 투표를 매일 올리지 않거나 순서가 바뀌면 엉뚱한 행을 클릭합니다.
-4. **투표 행 높이 등간격 추정** — `_vote_row_geometry`(`talkboard.py:458`)가 첫 두 행 간격으로 행 높이(기본 86px)를 추정해 3번째 행부터 외삽합니다. 제목이 길어 카드가 2줄이 되면 틀어집니다. (부분 완화책으로 인접 행 ±1~+3까지 재시도하는 로직은 있음 — `talkboard.py:813-819`)
-5. **부분 성공을 전체 성공으로 보고** — `extract_vote_urls_for_room()`(`chat_harvest.py:3104`)의 `ok` 판정은 "선정된 투표 중 1개라도 URL을 얻었으면" 성공입니다. `count=3`인데 실제로 1개만 성공해도 `status: ok`로 보고되어, 몇 개 중 몇 개가 실패했는지 결과 JSON만으로는 구분이 안 됩니다.
-6. **방 찾기 매칭 정책 불일치** — `room_finder.py`(목록, 완전일치)와 `search.py`(검색 폴백, 부분일치)의 기준이 다릅니다. 검색 폴백 경로에서 비슷한 이름의 방이 여럿이면 오검색 가능성.
-7. **이름 검증 없는 최종 폴백들** — `find_chat_hwnd_fuzzy()`(`chat_window.py`)와 `open_room_via_chat_filter()`(`win32_ui.py`)의 마지막 폴백 단계는 방 이름을 검증하지 않고 "가장 오른쪽 창" 또는 "보정 좌표" 결과를 그대로 성공 처리합니다.
-8. **URL 정규식의 한글 경계 처리 미비** — `URL_PATTERN`(`url_extractor.py:10`)의 문자 클래스가 한글을 배제하지 않아, `https://a.com에서`처럼 URL 뒤에 조사가 바로 붙으면 조사까지 URL에 포함될 수 있습니다. 테스트(`tests/test_url_extractor.py`)에 이 케이스가 없습니다.
-9. **`room_pause_sec` 기본값 불일치** — `VoteConfig` dataclass 기본 `0.5`(`vote_extractor.py:22`) vs YAML 로드 시 기본 `1.5`(`vote_extractor.py:33`).
-10. **댓글 1개뿐인 투표에서 종료조건 무력화** — `_has_comment_seq_one()`(`chat_harvest.py:2353`)은 순번 `1`과 함께 `2~5` 중 하나가 있어야 인정합니다. 댓글이 정확히 1개뿐이면 이 조건은 영원히 False이고, "버튼 4회 연속 미발견" 조건에만 의존하게 됩니다.
-11. **죽은 코드** — `chat_window.py`의 `find_chat_hwnd_fuzzy`와 `talkboard.py`의 `_panel_prefers_chat`에 `return` 이후 도달 불가능한 중복 코드 블록이 남아 있습니다. 실행에는 영향 없지만 유지보수 시 혼동 요소.
-12. **로그 인코딩 불일치** — Windows 콘솔 코드페이지에 따라 한글 로그가 mojibake로 남는 사례(`open_tb_run.txt`)가 있어, 실제 실행 시에도 콘솔 출력이 깨질 수 있습니다(UTF-8 강제 필요 여부 확인).
-13. ~~`vote_rpa.py`/`run.py` 경로의 로직 이원화~~ — 2026-07-06 `run.py`, `kakaotalk_rpa/vote_rpa.py` 삭제로 해결됨.
+0. **[✅] Windows 톡게시판 내용이 접근성 API로 전혀 읽히지 않음** — UIA/MSAA/IAccessible2/클립보드 모두 실패 확인(커스텀 GDI/Direct2D 렌더링). → **OCR 도입**(`platform/win/ocr.py`)으로 해결. 성능: OCR은 UIA보다 느려(수백 ms) 0.35초 TTL 캐시(`_CACHE_TTL_SEC`) 적용.
+1. **[✅] 창 배치 드리프트** — `find_talkboard_shell_hwnd`가 애매하면 `chat_hwnd`를 셸로 오인해 좌표가 매번 왼쪽으로 누적 이동. `shell_hwnd == chat_hwnd` 가드로 수정.
+2. **[✅] 리사이즈 후 검은 화면** — `_force_repaint()`(1px 축소·복원)로 해결, `_panel_texts()`에 중앙화.
+3. **[✅] 포커스가 메인 창으로 튐** — `activate_app(pid)`가 항상 "카카오톡" 메인 창을 우선 포커스해 화면이 튀는 문제. 3곳(`ensure_talkboard_vote_tab_win`, `click_talkboard_vote_title_win`, `close_vote_detail_to_list`)을 `_session_chat_hwnd` 기반 포커스로 수정.
+4. **[✅ 2026-07-06 최종 수정] 텍스트로 찾은 투표 카드 좌표를 클릭 시 무시하던 버그** — `select_vote_cards`가 OCR/UIA 텍스트 매칭으로 정확한 좌표(`title_element`)까지 반환하는데도, Windows 클릭 실행부(`click_talkboard_vote_title_win`)가 이를 버리고 `row_index` 기하 추정(맨 위 행=내일 날짜 가정)만으로 클릭 → 실측: "07/06" 텍스트가 정확히 선택됐는데 실제로는 3행 아래 "07/03" 카드가 클릭됨(맨 위 행이 실제로는 오늘 날짜였기 때문). **수정**: `click_pos` 파라미터를 추가해 텍스트 매칭 좌표를 최우선 시도, row_index 추정은 폴백으로만 사용.
+5. **[✅] `공지목록_확인` 로그 오해 소지** — 댓글수/참여상태 표시가 실제 판별에 안 쓰이고 늘 0으로 찍혀 혼동을 줌 → 로그 라인 삭제(판별 로직 자체는 변경 없음).
+6. **[✅] "통합검색" 오동작 (2곳)** — (a) `_activate_filtered_list_row`의 맹목적 Down+Enter → OCR 사전 확인(`_filtered_list_shows_target`) 추가. (b) `close_chat_list_search`의 `{Tab}{Tab}{Space}` → 검색창에서 Tab 후 Space 또는 오른쪽 클릭이 통합검색을 유발한다는 사용자 진단에 따라 Escape로 교체.
+7. **[✅] 댓글 링크 URL을 OCR로 직접 읽을 때의 오탐 위험** — 클릭+주소창 읽기(100% 정확) 우선 + 캐시(blogger_cache.json) 하이브리드로 대체. 6절 참고.
+8. **[✅] 디지털(숫자) 병합 버그** — `_extract_trailing_post_id`가 예전엔 단어들을 통째로 이어붙인 뒤 `\d{6,}` 정규식으로 뽑아 blogId와 postId 숫자가 섞여 잘못된 값이 만들어짐 → 단어 단위로 **정확히 12자리**인 것만 인정하도록 수정, 애매하면 None 반환(클릭 폴백 유도).
+9. **[✅] 이전 댓글 배치당 일부만 보임** — 20개씩 로드되지만 화면엔 5~6개만 보이는 문제 → 배치마다 최대 8회 스크롤하며 훑는 로직(`harvest_batch_with_scroll`) + 순번 기반 참고용 커버리지 점검(`seq_gaps`) 추가.
+10. **[✅] 재개 불가(중단되면 처음부터)** — `extract_all_rooms_resumable` + `(방이름,패턴)` 복합 키로 이미 끝난 방 스킵, 방마다 `on_progress`로 즉시 저장.
+11. **[✅] 카카오톡 크래시 시 스크립트 전체 사망** — `focus_main_chat_list` 실패를 try/except로 감싸 pid 재탐색 1회 재시도, 최종 실패해도 해당 방만 에러 기록하고 계속 진행하도록 수정. 실측 검증됨(경고 로그 후 정상 완료).
+12. **[✅] 방 간 이동 시 카카오톡 크래시(반복 관측)** — 기존 톡게시판을 Esc 연타로 닫는 경로가 원인으로 추정 → (a) 메뉴 토글 우선 시도로 순서 변경 + (b) `_close_room_after_extraction`로 방마다 WM_CLOSE 기반 사전 정리 도입. **주의**: (b)는 아직 전체 방 재실행으로 재발 여부를 완전히 검증하지 못함 — 다음 전체 실행에서 확인 필요.
+13. ~~`vote_rpa.py`/`run.py` 이원화~~ — 삭제로 해결.
+15. **[✅ 2026-07-06] 투표 탭 클릭 검증 실패를 무시하고 계속 진행** — `open_talkboard_vote_tab()`(`kakaotalk_rpa/chat_harvest.py`)이 탭 전환 검증(`tab_ok`) 실패해도 무조건 `status: "ok"`를 반환하던 버그. **수정**: 탭 검증도 실패하고 투표 목록도 못 찾았으면(`not tab_ok and not list_ok`) `status: "error"`로 반환하도록 변경 — 호출부는 이미 `status != "ok"`를 에러로 처리하고 있어 별도 수정 불필요.
+18. **[✅ 2026-07-06] 부분 성공을 전체 성공으로 보고** — `count=3`인데 1개만 성공해도 `status: ok`로만 남아 몇 개 중 몇 개 실패했는지 결과 JSON에서 구분 안 되던 문제. **수정**: `RoomExtractResult`/`extract_vote_urls_for_room` 반환값에 `votes_requested`(선택된 투표 수), `votes_succeeded`(URL을 1개 이상 확보한 투표 수) 필드 추가. 부분 성공 시 로그(`방_추출_완료`)와 콘솔(`[vote] 부분 성공: n/m개만 URL 확보`)에 명시.
+20. **[✅ 2026-07-06] 이름 검증 없는 최종 폴백들** — `find_chat_hwnd_fuzzy()`(`platform/win/chat_window.py`)와 `open_room_via_chat_filter()`(`platform/win/win32_ui.py`)의 마지막 폴백이 이름 검증 없이 성공 처리하던 버그. **수정**: (a) `find_chat_hwnd_fuzzy`의 "우측 채팅창" 최종 폴백에 라벨 부분 일치(`needle in text`) 조건 추가. (b) `open_room_via_chat_filter`의 마지막 좌표 클릭 폴백이 확인 없이 항상 성공 취급하던 것을 `AccessibilityError` 발생으로 변경 — 기존 호출부는 이미 별도로 재확인/예외 처리를 하고 있어 영향 없음.
+21. **[✅ 2026-07-06] URL 정규식의 한글 경계 처리 미비** — `https://a.com에서`처럼 조사가 URL에 붙는 문제. **수정**: `url_extractor.py`에 `TRAILING_HANGUL`(`[가-힣]+$`) 정규식을 추가해 `normalize_url()`에서 URL 끝에 바로 붙은 한글을 제거.
+22. **[✅ 2026-07-06] `room_pause_sec` 기본값 불일치** — dataclass 기본 0.5 vs YAML 로드 시 기본 1.5. **수정**: dataclass 기본값을 1.5로 통일.
+23. **[✅ 2026-07-06] 댓글 1개뿐인 투표에서 종료조건 무력화** — `_has_comment_seq_one()`이 순번 1과 2~5 중 하나가 함께 있어야 인정해, 댓글이 정확히 1개면 영원히 False였던 문제. **수정**: 보이는 순번이 `[1]` 하나뿐이면 그대로 인정하도록 변경 — 호출부가 "이전 댓글 보기 버튼도 없을 때만" 같이 확인하므로 오탐 방어는 유지됨.
+24. **[✅ 2026-07-06] 죽은 코드** — `find_chat_hwnd_fuzzy`에 도달 불가능한 중복 블록(정의되지 않은 `room_name` 변수 참조 포함)을 삭제. (`_panel_prefers_chat`는 미확인 — 다음 세션에서 별도 확인 필요.)
+25. **[✅ 2026-07-06] 로그 인코딩 불일치** — Windows 콘솔 코드페이지에 따라 mojibake 가능성. **수정**: `kakaotalk_rpa/console.py`에 `ensure_utf8_stdout()` 공용 함수 추가, `extract_votes.py`·`scripts/win_step_confirm.py`(13절의 공식 실행 경로) 진입부에서 호출하도록 통일. (`win_step_probe.py`는 애초에 콘솔이 아닌 UTF-8 파일로 결과를 저장하도록 설계돼 있어 대상에서 제외.)
+28. **[✅ 2026-07-06, 실사용자 스크린샷으로 확인] 투표 카드 클릭 검증이 클릭 직후 캐시된(클릭 전) OCR 텍스트를 잘못 확정으로 인정 — 로그는 목표 날짜(예 07/06) 검증 성공이라고 나오지만 실제 화면은 인접 행(07/05)이 열려 있었음** — `click_talkboard_vote_title_win`(`platform/win/talkboard.py`)이 클릭 후 `talkboard_screen_state_win`으로 화면을 폴링(0.12초 간격)하는데, OCR에는 0.35초 TTL 캐시가 있어(`platform/win/ocr.py`) 클릭 직후 첫 1~2회 폴링이 **클릭 전** 상태(목록 화면 등)를 그대로 재사용할 수 있다. 목록 화면에는 여러 날짜의 투표 제목이 함께 보이므로, 목표 날짜(예 07/06, 대개 목록 맨 위)가 우연히 그 안에 포함돼 있으면 실제로는 화면 전환이 끝나기도 전에(혹은 다른 행이 클릭됐는데도) "날짜 일치"로 오판해버린다. **수정**: (a) 각 클릭 직후 해당 패널의 OCR 캐시를 즉시 무효화(`invalidate(panel.hwnd)`)해 다음 판독이 항상 새로 캡처되도록 강제, (b) 날짜 일치가 **연속 2회** 확인돼야 최종 확정하도록 변경(1회만 맞으면 재무효화 후 한 번 더 확인) — 화면 전환 중 우연히 일치해 보이는 프레임 하나만으로 확정하지 않게 함. **주의**: 정적 코드 검토로 원인을 특정해 수정했으나, 실제 카카오톡 화면으로 재현·검증은 아직 못함 — 다음 실행에서 특히 목록 맨 위 근처 날짜를 지정한 방에서 로그의 `primary_date`와 실제 열린 화면이 일치하는지 확인 필요.
+29. **[✅ 2026-07-06, 실사용자 스크린샷으로 확인] 공지 목록이 실제로 열려 있는데도 "본문 미로딩"으로 오판해 방을 건너뜀** — `verify_talkboard_notice_screen`(`chat_harvest.py`, STEP 4)이 공지/투표 마커를 최대 10회(0.12초 간격, 총 ~1.2초) 폴링하고 중간에 강제 리페인트를 1회 시도하는데, 실측 사례에서 화면엔 이미 공지 목록(제목+댓글수)이 렌더링돼 있었음에도 그 예산 안에 OCR/텍스트 판별이 신호를 못 찾아 `content_ready=False`로 끝났고, 최종 판정도 `screen=unknown`이라 `notice_ok=False → status: error`로 처리돼 다음 방으로 넘어갔다. **수정**: (a) 폴링 라운드를 10→16회로 늘리고 강제 리페인트도 2회(5·11번째 라운드) 시도해 로딩이 느린 경우의 여유를 늘림. (b) 근본적인 안전장치로, 메뉴를 거쳐 톡게시판에 들어온 경우(`skipped_menu=False`, 카카오톡 UI 규칙상 첫 화면은 항상 공지 탭)에 한해 — 화면 판별이 끝내 `unknown`으로 실패했더라도 **투표 탭이 아님만 확인되면** 에러 대신 공지 탭으로 간주해 통과시키도록 폴백 추가(`톡게시판_공지탭_기본값_인정` 로그로 표시). **주의**: 실기기 재검증 필요 — 특히 (b)의 폴백이 실제로 투표 탭에 있을 때 잘못 통과시키지 않는지(즉 `is_on_vote_tab_win`이 이 상황에서 오탐 없이 정확히 False를 반환하는지) 다음 실행에서 확인 필요.
+30. **[✅ 2026-07-06, 실사용자 실행 로그로 확인] 투표 탭 클릭 직후 검증이 너무 빨리 실패해 실제로는 로딩 중이던 화면을 "공지 탭에 머묾"으로 오판** — 사용자 관찰: "투표탭 진입 직후 렌더링에 시간이 필요한데 바로 검증해서 다시 공지로 되돌아간 것처럼 보인다." `_click_talkboard_vote_tab_win`(`chat_harvest.py`)이 클릭 후 즉시(혹은 `WAIT_TAB=0.35초` 후) 딱 한 번만 `is_on_vote_tab_win`을 확인하고 실패하면 바로 포기했음(이슈 15 수정으로 이 실패가 `status: error`까지 이어지면서 이전보다 체감 실패가 늘어남). **수정**: (a) 즉시 검증 실패 시 **1초 간격으로 최대 5초**까지 재확인하는 인내 루프 추가(`VOTE_TAB_PATIENT_RETRIES=5`, `VOTE_TAB_PATIENT_INTERVAL_SEC=1.0`). (b) 사용자 추가 요청대로, 그 재확인 사이에 네트워크 오류 알림이 감지되면 확인 후 탭을 좌우로 흔들어 새로고침 유도(`has_network_error_win`/`_dismiss_network_error_win`, `platform/win/talkboard.py`). 같은 오류 감지+해제 로직을 `_wait_vote_list`(투표 목록 자체가 안 뜰 때의 재대기 루프)에도 적용. **2026-07-06 추가 수정(사용자가 실제 팝업 스크린샷 제공)**: 정확한 문구 확인됨 — "네트워크 연결상태를 확인하거나 잠시 후 다시 시도해 주세요. (504)", '확인' 버튼 하나짜리 표준 모달 대화상자. 이 알림은 OCR로 버튼 좌표를 찾아 클릭할 필요 없이(사용자 지시) **Enter 키 한 번**으로 기본 버튼을 확인하도록 변경(`find_network_error_confirm_pos` 삭제 → `has_network_error_win`으로 감지만 하고 `press_shortcut(KEY_RETURN)`으로 닫음). `_NETWORK_ERROR_MARKERS`에 정확한 문구("네트워크 연결상태") 추가.
+32. **[✅ 2026-07-06, 실사용자 스크린샷으로 확인] 투표 카드 클릭 좌표가 "목록은 균등한 행높이로 나열된다"는 가정으로 계산돼, 실제 화면과 어긋나면 인접 행을 클릭** — `list_talkboard_vote_cards_win`(`platform/win/talkboard.py`)이 UIA로 위치를 못 읽으면(거의 항상 — MoimFeedView는 커스텀 렌더링) OCR **텍스트만**(`_panel_texts`, 위치 정보 없음) 모은 뒤 `start_y = pt + min(95, h*0.11)`, `row_h = max(56, min(78, h/(len+2)))`로 각 제목의 y좌표를 **계산해서 만들어냈다** — 이슈 4에서 "텍스트로 찾은 좌표를 우선 클릭"하도록 고쳤지만, 그 "좌표"조차 실측이 아니라 가정 기반 추정이었던 것. 실제 화면엔 "채팅방 밖의 생각도 궁금하다면?" 배너처럼 가변 높이 요소가 목록 위에 나타날 수 있어(사용자 스크린샷으로 확인), 그 배너 유무에 따라 실제 목록 시작 위치가 가정과 달라지면 계산된 좌표 전체가 밀려 인접 행(07/06을 찾았다고 인식했는데 실제 클릭은 07/05)을 클릭하게 된다. **수정**: OCR 모듈에 이미 있던 단어 단위 실측 좌표 함수(`ocr_words_hwnd` — x/y/width/height 포함)를 사용하도록 변경. 단어들을 y좌표 기준으로 "같은 줄"로 묶고(`find_url_rows_with_nickname` 등 기존 코드와 동일한 y-tolerance 그룹핑 패턴), 줄 텍스트가 투표 제목 조건에 맞으면 그 줄의 **실측 바운딩박스 중심 좌표**를 그대로 클릭 좌표로 사용 — 더 이상 어떤 배치 가정도 하지 않는다. 이제 완전히 쓸모없어진 `_vote_title_date_key`(날짜순 정렬용, 실측 좌표는 자체적으로 화면상 위치 순이라 불필요)도 함께 제거. **주의**: 실기기 재검증 필요. 여전히 남는 한계(이슈 17과 동일): 제목이 2줄로 줄바꿈되면 이 줄 그룹핑이 제목을 반으로 쪼갤 수 있음 — 이 경우 마지막 안전망인 `_vote_row_geometry`(`__row_N`, 균등 추정) 폴백으로 넘어간다.
+31. **[✅ 2026-07-06, 실사용자 관찰로 확인 — 자동화 스스로가 만든 깜빡임] 톡게시판이 열린 뒤 자동화 자체의 반복 클릭/리사이즈가 화면을 공지↔투표로 계속 오가게 만듦** — 사용자 관찰: "공지 목록이 분명 있었는데 계속 깜빡이며 인식을 못 하고, 투표탭이 클릭돼 보였는데 마우스가 다시 공지탭으로 가고 내용도 공지 목록으로 보인다." 원인은 `ensure_talkboard_vote_tab_win`(`platform/win/talkboard.py`)의 재시도 로직 — 투표 탭 클릭 후 0.35초 만에 검증해 실패하면 **공지 탭을 다시 클릭**한 뒤 →→ 키로 되돌아오는 "복구" 동작을 최대 3회 반복했는데, 렌더링이 원래 느린 상황에서 이 복구 동작 자체가 화면을 공지↔투표로 계속 오가게 하고 매번 렌더링을 처음부터 다시 트리거해 검증을 더 어렵게 만드는 역효과를 냈다. **수정**: (a) `ensure_talkboard_vote_tab_win`을 "클릭은 한 번만, 그 뒤 0.3초 간격으로 최대 8회(~2.4초) 재확인만" 하도록 단순화 — 공지 탭을 다시 클릭하는 복구 동작 완전히 제거. (b) STEP 4(`verify_talkboard_notice_screen`)의 본문 로딩 대기 루프도 라운드 간격을 0.12→0.4초로 늘리고 강제 리페인트(리사이즈) 횟수를 2회→1회로 줄여, 판별 자체가 화면을 자주 건드리지 않게 함. 전체적으로 "동작 후 바로 확인하지 말고 딜레이를 두고, 여러 차례 반복 시도하지 않는다"는 사용자 지시를 반영. **주의**: 실기기 재검증 필요.
+
+33. **[✅ 2026-07-06, 실사용자 지적] 「이전 댓글 보기」를 다 클릭하기 전에 화면에 보이는 링크부터 클릭해 추출** — `load_comments_and_harvest_urls_via_click`(`chat_harvest.py`)이 상세 화면 진입 직후, 아직 "이전 댓글 보기 133" 같은 버튼이 남아 있는(=전체 이력을 다 못 불러온) 상태에서 바로 `harvest_batch_with_scroll()`을 호출해 화면에 보이는 링크를 클릭/추출하고 있었다. **수정**: 1단계(버튼이 없어질 때까지 클릭만 반복 — 훑지 않음) → 2단계(맨 위까지 스크롤해 처음 글을 상단에 오게 한 뒤 그 지점부터 끝까지 훑기)로 명확히 분리. 자세한 내용은 5절 STEP 7~8 참고.
+34. **[✅ 2026-07-06, 실사용자 지적] 스크롤이 한 배치만큼 정확히 안 넘어가 같은 댓글이 다시 처리되며 중복 클릭 발생** — 가상 스크롤 특성상 스크롤 후 이전 배치의 마지막 몇 줄이 다음 배치 화면에도 다시 보이는 경우가 있는데, 기존엔 URL이 확정된 **후**에만(`seen` 집합) 중복을 걸렀기 때문에, 이미 처리한 줄의 링크를 다시 클릭(느리고 불필요한 브라우저 왕복)하는 낭비가 있었다. **수정**: URL을 확정하기 전에 (닉네임, OCR 원문) 조합으로 이미 처리한 줄인지 먼저 확인(`processed_rows`)해, 두 번째부터는 클릭·캐시 조회 자체를 건너뛴다.
+
+35. **[✅ 2026-07-06, 실사용자 로그로 확인] 여러 겹의 대기·재시도가 쌓여 톡게시판 진입~투표 상세 진입까지 2분 소요** — 사용자 실측: 투표탭 클릭 15초, 투표카드 클릭 40초, 상세 진입까지 47초. 원인 두 가지를 함께 확인:
+    - **(a) 탭 전환 검증에 대기 레이어가 3겹으로 중첩**: `ensure_talkboard_vote_tab_win`(클릭+자체 대기 ~2.4초) → `_click_talkboard_vote_tab_win`의 별도 재클릭+대기(0.47초) → 실패 시 또 1초 간격 최대 5초 재확인 루프 → `open_talkboard_vote_tab`의 `_wait_vote_list`(2.5초×최대 2회 새로고침=7.5초)까지, 실패할 때마다 매번 최대치를 다 채워 15초 이상 소요. **수정**: 재클릭 폴백과 큰 재확인 루프를 제거하고, 네트워크 오류 감지 시에만 `ensure_talkboard_vote_tab_win`을 한 번 더 시도(총 1회 재시도로 제한). `_wait_vote_list`도 2.5초×2회→1.5초×1회로 축소.
+    - **(b) 투표 카드 클릭 검증에서 "날짜를 아직 못 읽음(None)"과 "확정된 오답"을 구분하지 못함**: 실측 로그에서 `날짜 불일치 ... got=None` — 화면은 이미 상세로 전환됐는데 날짜 텍스트를 아직 못 읽었을 뿐인데도(렌더링 지연) 곧바로 "오답"으로 판정해 뒤로가기 후 재시도하는 걸 반복했다. 이 뒤로가기+재진입 사이클 하나가 몇 초씩 걸려 후보/방식을 여러 번 시도하는 동안 수십 초가 누적됐다. **수정**: `primary_date`와 `vote_dates`가 **둘 다 비어 있으면**(=아직 못 읽음) 뒤로가기 없이 같은 자리에서 재확인, 날짜가 실제로 읽혔는데 다르면(=확정된 오답)만 뒤로가기. 함께, 연속 2회 일치를 요구하던 디바운스(이슈 28)도 제거(이슈 32로 클릭 좌표 자체가 실측 기반으로 정확해져 디바운스가 주던 이점보다 두 배로 느려지는 비용이 더 커짐) — 단일 확인으로 되돌림.
+    실기기 재검증 필요.
+
+36. **[✅ 2026-07-06, 실사용자 지적] 투표 목록 제목을 OCR 단어로 재구성할 때 띄어쓰기가 사라짐** — 이슈 32에서 `list_talkboard_vote_cards_win`을 OCR 단어 좌표 기반으로 바꾸면서, 같은 줄로 묶인 단어들을 공백 없이 이어붙였다(`"".join(...)`) — 실제 화면은 "07/06 월요일 공감&투표"처럼 띄어쓰기가 있는데 로그엔 "07/06월요일공감&투표"로 찍힘(사용자가 캡처와 로그를 대조해 확인). 현재 날짜 라벨(`07/06`, `7/6`)·패턴(`공감&투표`) 매칭은 둘 다 내부에 공백이 없어 우연히 영향받지 않았지만, 원본 화면과 다른 텍스트를 만들어내는 건 그 자체로 잠재적 위험(다른 방의 title_patterns에 공백이 포함되면 매칭 실패 가능)이라 수정. **수정**: 단어를 이어붙일 때 공백 하나씩 넣어(`" ".join(...)`) 원래 띄어쓰기를 보존 — 좌표 계산(이슈 32의 핵심 수정)에는 영향 없음.
+
+37. **[✅ 2026-07-06, 실사용자 로그로 확인] 투표 카드 클릭 시도 자체가 한 번도 안 되고 "시도 없음"으로 실패** — `click_talkboard_vote_title_win`(`platform/win/talkboard.py`)의 클릭 후보 목록(`pos_candidates`)이 완전히 비어 아무 클릭도 시도하지 못한 채 실패하는 사례 확인. 원인 추적: `click_pos`(텍스트로 찾은 좌표)가 없을 때 유일한 대안인 `resolve_vote_row_click_pos` → `_vote_row_geometry`가, 패널 rect를 순간적으로 작게 읽었을 때(리사이즈 중 등) 0번째 행조차 "패널 아래 경계를 넘는다"고 판단해 **빈 리스트**를 반환할 수 있었다 — 그러면 row 후보도 전혀 안 생겨 클릭 후보가 0개가 된다. **수정**: 0번째 행만은 계산된 y가 패널 경계를 넘더라도 패널 안쪽으로 clamp해서 최소 1개는 반드시 후보에 남도록 수정. 또한 "시도 없음" 로그에 `click_pos` 유무와 행 후보 실패 개수를 함께 남겨, 재발 시 원인을 로그만으로 바로 알 수 있게 함.
+
+38. **[✅ 2026-07-06, 사용자 요청] 로그에 시간 정보가 없고 중간 동작(재시도·대기 한 번 한 번)이 안 남아 병목 분석이 어려움** — 지금까지는 사용자가 스톱워치로 직접 시간을 재서("탭클릭 15초" 등) 병목을 알려줘야 했다. **추가**: (a) `kakaotalk_rpa/console.py`에 `trace(msg)`/`elapsed_sec()` 공용 유틸 추가 — 프로세스 시작 시각 하나를 기준으로 삼아, 서로 다른 함수·모듈에서 찍은 로그도 같은 타임라인에서 비교 가능. 형식: `[추적 HH:MM:SS.mmm +12.345s] message`. (b) 기존 `StepLog.add()`(구조화된 단계 로그)에도 `elapsed_sec` 필드와 콘솔 출력(`[단계 +12.345s] ...`)에 경과 시간 추가. (c) 다음 지점에 `trace()` 호출 추가 — 투표 탭 클릭 시도/전환 확인(`ensure_talkboard_vote_tab_win`), 투표 카드 클릭 후보별 시도·날짜불일치·타임아웃(`click_talkboard_vote_title_win`), 투표 목록 대기 회차·네트워크 오류 감지(`_wait_vote_list`), 「이전 댓글 보기」 클릭 1~3단계 진행 상황과 훑기 회차별 URL/순번 누적치(`load_comments_and_harvest_urls_via_click`), 신규 닉네임 링크 클릭 시도(`harvest_links_in_view`). 이제 로그만으로 어느 재시도·대기 구간이 실제로 얼마나 걸렸는지 바로 계산 가능.
+
+39. **[✅ 2026-07-06, 실사용자 `trace()` 로그로 확인] OCR 재확인 루프의 "1회 대기"가 실제로는 1초 이상 걸려, 반복 횟수만큼 그대로 곱해져 심각하게 느려짐** — 이슈 38에서 추가한 `trace()` 시간 로그로 정확히 측정됨: `click_talkboard_vote_title_win`의 검증 루프(10회, `time.sleep(0.15)`)가 방식(row_title/card_body/title_dbl) 하나당 **약 14.7~15.1초**씩 걸리고 있었다 — 설계상 예상은 1.5초(10×0.15초)였는데 실측은 10배 가까이 더 걸린 것. 원인: 매 회차 호출하는 `talkboard_screen_state_win`(→`_panel_texts`→OCR)이 이 사용자 시스템에서 **1회에 약 1.3~1.5초**가 걸렸다(설계 당시 가정한 "수백 ms"보다 훨씬 느림) — `sleep(0.15)`은 사실상 무의미했고, 매 회차가 그냥 느린 OCR 캡처+인식 자체였다. 후보(최대 6개) × 방식(3개) × 10회 검증이 곱해지면서 방 하나에서 투표 카드 클릭 단계가 2분을 훌쩍 넘기고 있었다. **수정**: OCR 기반 검증 루프의 반복 횟수를 전부 대폭 축소 — `click_talkboard_vote_title_win` 10→3회, `ensure_talkboard_vote_tab_win` 8→3회, STEP4 본문 로딩 대기 10→5회, 이전 댓글 로드 2단계의 맨 위 스크롤 확인 24→12회. 반복 횟수를 늘려도 "더 오래 기다리는" 효과가 없고 그냥 느린 OCR을 반복 실행할 뿐이므로, 횟수는 최소로 하고 각 회차의 OCR 자체가 이미 충분한 여유 시간 역할을 하도록 설계 방향을 바꿈. **주의**: 실기기 재검증 필요 — 이번엔 `trace()` 로그(이슈 38)로 각 단계의 실제 소요 시간을 바로 확인할 수 있음. 근본적으로 OCR 캡처+인식 자체가 느린 시스템이라는 게 확인된 만큼, 필요하면 `platform/win/ocr.py`의 `_OCR_SCALE`(현재 3배 업스케일) 축소도 고려 대상이나, URL 정확도에 영향을 줄 수 있어 이번엔 손대지 않음.
+
+40. **[✅ 2026-07-06, 실사용자 `trace()` 로그로 확인 — 심각도 높음, 카카오톡 창 전체가 닫히는 사고로 이어짐] 실제로는 상세 화면에 이미 진입했는데 인식하지 못해, 남은 후보들을 목록 좌표 그대로 계속 잘못 클릭 → 결국 모든 창이 닫힘** — 사용자 관찰: "76초에 이미 상세 페이지에 접근했는데 상세 페이지인 걸 인식 못한 것 같고, 그 뒤로 이전 댓글 보기를 다 클릭하지도 못하고 중간에 모든 창이 닫혔다." 로그 분석: `text_pos:card_body`/`text_pos:title_dbl` 클릭 이후 화면이 실제로는 상세로 전환됐을 가능성이 높은데도 `screen != vote_detail`로 계속 판정돼, 곧바로 `row_1`·`row_2`·`row_0`·`row_3`·`row_4` 후보로 넘어가 **목록 레이아웃 기준 좌표를 상세 화면에 그대로 클릭**(row_title/card_body/title_dbl, 특히 더블클릭 포함)했다 — 이게 의도치 않은 UI 요소를 건드려 카카오톡 창이 전부 닫히는 사고로 이어진 것으로 추정. 원인은 `vote_detail_open_win`이 오직 특정 문구(`_VOTE_DETAIL_MARKERS`: "이전 댓글 보기"/"다시 투표하기"/"투표 마감"/"종료된 투표입니다")로만 상세 화면을 판별하는데, 이 문구를 OCR이 못 읽으면(렌더링 타이밍, 폰트 등) 실제로 상세 화면이어도 `screen`이 "unknown"으로 남아 목록으로 오인됐다. **수정**: (a) `talkboard_screen_state_win`에 최후 보루 분기 추가 — 목록 마커·참여 배지 없이 투표 제목(날짜)만 단독으로 보이면 상세 화면으로 간주. (b) `click_talkboard_vote_title_win`의 후보 순회 루프에 **안전장치** 추가 — 새 후보를 클릭하기 전에 항상 먼저 현재 화면이 목록인지 확인하고, 이미 상세(목표 날짜 일치)면 그 자리에서 성공 처리, 목표가 아닌 다른 상세면 **후보 순회 자체를 중단**하고 뒤로가기 — 잘못된 화면에 좌표를 계속 클릭하는 일을 원천 차단. **주의**: 실기기 재검증 필수 — 특히 (a)의 새 분기가 실제 목록 화면을 상세로 오판하지 않는지(과탐 위험) 확인 필요.
+
+41. **[✅ 2026-07-06, 실사용자 관찰] "이전 댓글 보기" 버튼 위치가 매번 위/아래로 ~300px씩 튀는 것처럼 보임** — 사용자 관찰: "버튼 위치는 고정인데 클릭이 위/아래로 왔다갔다 하는 것 같다." `_find_prev_comment_button`이 `find_phrase_pos`(OCR 퍼지 매칭, 기본 `min_ratio=0.6`)로 문구 위치를 찾는데, 댓글이 많은 화면에서는 유사도 0.6짜리 느슨한 기준으로 다른 문구를 잘못 고를 여지가 있다. **수정**: (a) 이 문구는 고정 문자열이므로 `min_ratio`를 0.82로 올려 오매칭 가능성을 줄임. (b) 매 클릭 시도마다 발견된 좌표와 직전 클릭 좌표의 차이(dx/dy)를 `trace()`로 남겨, 다음 실행에서 실제로 좌표가 튀는지 정확한 수치로 확인 가능하게 함. **주의**: 실기기 재검증 필요 — 특히 다음 로그의 dx/dy 값으로 이 가설이 맞는지 확인 후 필요하면 추가 조치.
+42. **[✅ 2026-07-06, 실사용자 로그로 확인] 투표 카드 클릭 6개 후보 × 3방식 = 18회 시도가 전부 실패(이슈 39 수정 직후 실행)** — 이슈 39에서 재확인 횟수를 10→3회로 줄인 직후 실행에서, 이전엔 성공하던 클릭이 이번엔 18번 전부 실패했다. 이 실행은 OCR 1회가 약 0.27~0.3초로 빨랐던 것으로 보아(이전 실행은 1.4초대) 반복 3회(≈0.9초)가 이 실행에서는 실제 렌더링 여유 대비 너무 짧았을 가능성이 있다. **수정**: 재확인 횟수를 3→5회로 절충(시스템별 OCR 속도 편차가 커서 어느 한쪽에 고정하기 어려움). 함께, 18번 다 시도했는데도 최종 실패 메시지가 "시도 없음"(기본값 그대로)으로 남아 실제 시도 내역이 로그에 안 보이던 문제도 수정 — 상세 화면이 한 번도 감지되지 않고 방식이 끝나면 `last_detail`을 그 시도 내용으로 갱신하도록 함. **주의**: 여전히 근본적으로는 OCR 속도가 시스템/순간마다 크게 달라 고정 반복 횟수로는 완벽히 대응하기 어려움 — 실기기에서 추가 확인 필요.
+
+43. **[✅ 2026-07-06, 사용자 요청 — 마무리 4건] 전체 파이프라인이 처음부터 끝까지 성공(URL 147개 수집 확인)한 뒤, 사용자가 요청한 4가지 디테일 개선**:
+    - **(a) 전용 브라우저 창이 카톡/톡게시판 위로 겹쳐 화면 인식을 막음** — `open_dedicated_browser_window`(`platform/win/link_resolver.py`)가 브라우저 창을 띄운 직후 화면 왼쪽 위의 작은 영역(`_DEDICATED_WINDOW_RECT = (0,0,480,360)`)으로 옮기도록 수정. 카톡 메인/채팅/톡게시판 창은 전부 화면 오른쪽에 정렬되므로 왼쪽 위는 항상 비어 있다는 점을 이용.
+    - **(b) 링크 100개 이상 열리며 탭이 계속 쌓여 메모리 사용량·속도 저하** — `click_link_and_resolve_url`이 URL을 다 읽은 직후 그 탭을 Ctrl+W로 닫도록 수정(`_close_current_tab`) — 창에 열린 탭 수를 항상 1개 안팎으로 유지. 이 탭이 마지막 탭이라 창 자체가 닫히는 경우를 대비해 `ensure_browser()`(`chat_harvest.py`)가 매번 `browser_hwnd`가 살아있는지(`win32gui.IsWindow`) 확인하고 죽어 있으면 새로 띄우도록 자체 복구 로직 추가.
+    - **(c) 링크 클릭 후 포커스가 카톡 메인 창의 채팅 검색란으로 이동해 투표 화면 일부를 가림** — `refocus_kakao()`(`load_comments_and_harvest_urls_via_click` 내부)가 예전엔 채팅창 포커스 시도 실패 시 `activate_app(pid)`(항상 메인 창 우선 포커스)로 넘어갔는데, 이제 **톡게시판 셸 창을 직접** `_force_foreground`로 포커스하도록 우선순위를 바꿔, 메인 창으로 튈 일 자체를 없앰(채팅창 포커스·activate_app은 톡게시판을 못 찾을 때만 쓰는 폴백으로 남김).
+    - **(d) 닉네임-blogId 캐시 매칭이 부정확** — 사용자 설명: 닉네임이 "abc/한글/vsd"처럼 슬래시로 여러 조각 이어붙여진 경우가 많은데, 그중 어떤 조각이 실제 지금 올린 블로그인지 정확히 알 수 없고, 매번 정확히 맞힐 필요도 없다("닉네임은 중요하지 않다, blog_id는 DB에서 계속 최신으로 받아온다"). **수정**: `blogger_cache.py`에 `_nickname_key()` 추가 — 닉네임을 캐시 키로 쓸 때 항상 슬래시 기준 **첫 조각만** 사용하도록 통일(`get()`/`remember()` 양쪽 모두 적용). 기존 `blogger_cache.json`(5,487건)도 이 규칙으로 재-키잉해 5,468건으로 정리(충돌 19건은 `last_seen`이 더 최신인 쪽 유지).
+    **주의**: (a)~(d) 전부 실기기 재검증 필요 — 특히 (b)는 Ctrl+W가 다른 창/포커스에 잘못 전달되지 않는지, (c)는 톡게시판 셸을 못 찾는 예외 상황에서 폴백이 정상 동작하는지 확인 필요.
+
+44. **[✅ 2026-07-06, 실사용자 실측 확인 — 데이터 정확성 문제] 재개(resumable) 로직이 "날짜"를 고려하지 않아 어제 완료한 방을 오늘도 계속 스킵함** — 실측: `vote_urls.json`에 어제(2026-07-06) 완료된 방 2개가 남아 있었는데, 오늘(2026-07-07) 실행에서도 "스킵 — 이미 완료됨"으로 건너뜀. `_room_is_done`(`vote_extractor.py`)이 `(방이름, title_patterns)` 키만으로 완료 여부를 판단하는데, 투표는 매일 새로 열려도 title_patterns(예: "공감&투표")는 날짜와 무관하게 고정이라 이 키가 절대 안 바뀐다 — 그래서 한 번 완료되면 그 결과가 영원히 "완료됨"으로 남았다. **수정**: `_room_is_done`에 `today` 파라미터 추가 — 저장된 `votes[].date`(추출 시 제목의 MM/DD로 계산해 저장됨) 중 하나라도 오늘 날짜와 일치해야 "오늘 완료"로 인정하도록 변경. 오늘 날짜가 없으면(어제 이전 데이터) 다시 추출을 시도한다. **주의**: 실기기 재검증 필요 — 다음 실행에서 어제 완료된 방들이 오늘 정상적으로 재추출되는지 확인.
+45. **[✅ 2026-07-06, 실사용자 관찰] 「이전 댓글 보기」 버튼이 매 카드마다 위치가 달라 클릭이 어긋나고, 한 번 덜 클릭한 채(46→6) 종료됨** — 사용자 스크린샷 확인: 투표 카드마다 상단 콘텐츠(배너·투표 옵션 개수 등)의 높이가 달라 버튼의 실제 화면 위치가 카드마다 다른 건 정상이지만, 문제는 그 버튼을 정확히 못 찾아 "다시 투표하기"나 인접 요소가 대신 클릭되고, "이전 댓글 보기 46"이 "6"으로 바뀔 때까지(클릭 2회)만 진행되고 멈춰버린 것(6이 남았는데 한 번 더 클릭이 필요했음). 원인 분석: 기존 OCR 매칭(`find_phrase_pos`)은 "이전 댓글 보기" 문구 전체를 한 덩어리로 퍼지 매칭하는데, winocr이 시각적으로 한 줄인 텍스트를 두 조각(예: "이전"과 "댓글 보기 71")으로 쪼개 인식하는 경우(코드에 이미 기록된 기존 관찰)에는 부분 매칭만 되어 좌표가 어긋날 수 있었다. **수정**: `platform/win/ocr.py`에 `find_prev_comment_button_pos()` 신규 추가 — 문구 전체 퍼지 매칭 대신 "댓글"·"보기"가 같은 줄 또는 인접한 두 줄에 함께 있는지로 판별(단어 조합 자체가 흔치 않아 이 방식이 더 안정적), 같은 줄 끝의 숫자를 "남은 개수"로 함께 추출. `_find_prev_comment_button`이 이 함수를 우선 사용하도록 교체. 추가로 `_find_prev_comment_button_with_count()`를 만들어 1단계 반복 클릭 루프가 "마지막으로 확인된 남은 개수"를 기억하게 하고, 그 값이 0보다 크면(아직 더 있다는 게 확실하면) 버튼 인식을 놓쳐도 완료로 단정하지 않고 더 버티도록(연속 미발견 허용치 4회→7회) 수정. **주의**: 실기기 재검증 필요 — 유닛 테스트(합성 OCR 단어)로는 "댓글"·"보기"가 서로 다른 줄로 쪼개진 경우까지 정상 동작 확인함.
+
+46. **[✅ 2026-07-07, 실사용자 지적 — 심각도 높음, 연쇄 실패의 근본 원인] 톡게시판 접근 실패 시 방 정리(close) 없이 바로 return해 다음 방들이 연쇄 실패** — 실측: 방1(🌿블로그, 클립 1포방🌿)이 톡게시판 접근 실패로 끝났는데, 그 뒤 방2·방3이 전부 "검색 후 채팅창이 열리지 않음"으로 실패, 방4는 아예 "PID ... UI 루트를 찾지 못했습니다"로 실패 — 방 하나가 무너지자 도미노처럼 전부 무너짐. 원인: `extract_vote_urls_for_room`(`chat_harvest.py`)에서 `open_talkboard_vote_tab()`이 실패(`status != "ok"`)하면 **`_close_room_after_extraction()` 호출 없이 바로 return**하고 있었다 — 성공 경로나 "조건에 맞는 투표 없음" 등 다른 실패 경로는 전부 정리를 호출하는데, 이 경로만 빠져 있었다. 그 결과 실패한 방의 톡게시판·채팅창이 열린 채로 남아, 다음 방 검색·오픈이 그 잔여 창을 건드리며 연쇄적으로 무너졌다(사용자 진단 그대로 확인됨: "이전 창이 남아 있어서 다음 방에서 다른 투표창으로 접근하는 것으로 보여"). **수정**: 이 조기 반환 경로에도 `_close_room_after_extraction()` 호출을 추가.
+47. **[✅ 2026-07-07, 사용자 요청] 방 검색 시 쉼표 앞 짧은 접두어만 써서 검색 결과가 모호해짐** — `_input_query_for_search()`(`search.py`)가 방 이름 전체가 아니라 **첫 쉼표 앞부분만** 잘라 검색창에 입력하고 있었다(예: "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요" → "🔥블로그"만 입력) — 이렇게 짧고 흔한 접두어는 이름이 비슷한 다른 방과 겹쳐 검색 결과가 모호해지고 채팅창이 안 열리는 원인이 될 수 있다(사용자 지적: "블로그 검색을 할 때 일부 단어로 검색하지 말고 전체 내용 다 넣어서 검색해줘"). **수정**: 쉼표 자르기를 제거하고 방 이름 전체를 그대로 검색어로 사용하도록 변경.
+48. **[✅ 2026-07-07, 실사용자 실측 확인] 톡게시판 본문이 검은 화면인 채 리페인트 1회로 복구 안 됨** — 실측: 리사이즈 강제 리페인트를 1회 시도했는데도 그 뒤 투표 탭 클릭까지 전부 "공지마커 0→0, 투표제목 0→0"(패널 전체가 텍스트 0건)으로 남아, 결국 톡게시판 접근 실패로 이어짐. 이슈 39(속도 개선)에서 리페인트를 1회로 줄인 게, 진짜 검은 화면(렌더링 실패)에는 부족할 수 있다는 게 확인됨. **수정**: STEP4 본문 로딩 대기 라운드를 5→7회로, 리페인트 시도를 1회(라운드 2)→2회(라운드 2, 5)로 늘려 절충.
+
+49. **[✅ 2026-07-07, 실사용자 로그+관찰로 확인 — 이슈 40의 진짜 근본 원인] 상세 화면이 실제로 열렸는데 감지에 실패해 투표 카드를 계속 클릭, 그 stray 클릭이 우연히 "이전 댓글 보기"를 눌러 100→20까지 진행되다 실패** — 로그에는 투표 카드 클릭 18회(후보 6 × 방식 3)가 전부 "상세화면 미확인"으로 실패했는데, 사용자는 "투표 상세까지 잘 진입했고 이전 댓글 보기가 100→20까지 눌렸다"고 관찰. 두 사실을 종합하면: **첫 클릭에 상세가 실제로 열렸으나 `vote_detail_open_win`이 감지 실패 → 상세 화면 위에서 18번을 계속 클릭 → 그 클릭들이 우연히 화면의 "이전 댓글 보기" 버튼 등을 눌러 100→20이 됨 → 결국 포기·실패**. 근본 원인은 `vote_detail_open_win`(`platform/win/talkboard.py`)이 `_panel_texts`의 joined 문자열에 **정확한 문구** "이전 댓글 보기"(공백 포함)가 그대로 있는지만 검사한 것 — OCR이 공백 없이("이전댓글보기") 읽거나 winocr이 단어 순서를 흩뜨려("이전" … 다른 텍스트 … "댓글 보기 71") joined에 정확한 substring이 안 생기면 상세인데도 미감지됐다. **수정**: `_texts_have_detail_signal()` 신규 — (1) 공백을 모두 제거한 문자열에서 substring 검색(공백 문제 해소), (2) 그래도 안 걸리면 상세 전용 단어 조합("댓글"+"보기" 또는 "다시"+"투표하기") 존재로 판별(순서 흩뜨림 해소). 목록/공지 화면엔 이 조합이 없어 오탐 위험 낮음(유닛 테스트로 목록·공지 False 확인). 이 수정으로 상세가 열리면 **첫 후보에서 바로 성공 처리**돼 18회 stray 클릭도 사라진다.
+50. **[✅ 2026-07-07, 실사용자 지적] 「이전 댓글 보기」 남은 개수가 적을 때(20) 버튼 윗부분을 클릭해 실패** — `find_prev_comment_button_pos`(`platform/win/ocr.py`)가 클릭 좌표를 매칭된 **행 전체**의 바운딩박스 중심으로 잡았는데, winocr이 버튼 옆/위의 다른 텍스트까지 같은 행(또는 인접 병합 행)으로 묶으면 중심이 버튼에서 위쪽으로 밀렸다. 또 "댓글"+"보기"만으로 매칭해 상단의 우연한 조합을 먼저 집을 위험도 있었다. **수정**: (a) 클릭 좌표를 행 전체가 아니라 "댓글"·"보기" **단어 자체**의 중심으로 계산(옆 텍스트에 안 끌려감), (b) 후보 중 "이전"까지 포함한 행을 1순위로(없을 때만 "댓글"+"보기"만 있는 행) 선택해 진짜 버튼을 우선. 유닛 테스트로 상단 오탐 무시·앵커 중심 계산 확인.
+
+44. **[✅ 2026-07-06, 사용자 지적] 재개 실행 시 "이미 완료됨" 판단이 날짜를 고려하지 않아 어제 끝낸 방을 오늘도 스킵함** — `title_patterns`(예: "공감&투표")는 날짜와 무관하게 고정인데, `_room_is_done`(`vote_extractor.py`)이 (방이름,패턴) 키만으로 "완료"를 판단해 어제 결과가 오늘도 계속 유효한 것으로 남았다. **수정**: `votes[].date`(제목의 MM/DD로 계산된 값)에 오늘 날짜가 하나라도 있어야 "오늘 완료"로 인정하도록 `_room_is_done`에 `today` 비교 추가.
+45. **[✅ 2026-07-07, 실사용자 관찰] 상세 화면에 실제로 진입했는데도 계속 "상세화면 미확인"으로 실패** — `vote_detail_open_win`이 `_VOTE_DETAIL_MARKERS`의 **정확한 문구**("이전 댓글 보기" 등)가 joined 문자열에 그대로 있는지만 확인했는데, OCR이 공백을 없애 읽거나(예: "이전댓글보기") winocr이 한 시각적 줄을 두 조각으로 쪼개면 정확한 substring이 안 만들어져 상세 화면인데도 못 알아챘다. **수정**: `_texts_have_detail_signal()` 추가 — 공백 제거 후 매칭 + "댓글"·"보기" 단어 조합 존재로도 판별하는 폴백을 추가. 함께, "이전 댓글 보기" 버튼 좌표도 행 전체 바운딩박스 중심 대신 **"댓글"/"보기" 단어 자체의 중심**으로 잡도록 `find_prev_comment_button_pos`(`ocr.py`) 수정 — 남은 개수가 적어질수록 버튼 위/옆의 다른 텍스트까지 같은 행으로 묶여 클릭 좌표가 밀리는 문제 방지.
+46. **[✅ 2026-07-07, 사용자 가설 — 검증 필요] 투표 카드 클릭 시 더블클릭(title_dbl) 방식조차 계속 실패 — 단일클릭이 먼저 실행되며 더블클릭 판정을 방해했을 가능성** — 사용자 관찰: "혹시 진입할 때 더블클릭해야 진입이 되는데 클릭만 해서 그런 건 아닐까?" 기존엔 `attempts` 순서가 `row_title`(단일)→`card_body`(단일)→`title_dbl`(더블) 이었는데, 이 목록이 실제로 더블클릭으로만 열리는 UI라면 앞선 두 단일클릭이 같은 위치 근처에 남아 있다가 뒤이은 더블클릭과 겹쳐(트리플클릭처럼 인식되는 등) 더블클릭 판정 자체가 무효화될 수 있다. **수정**: `title_dbl`을 맨 먼저 시도하도록 순서 변경 — 후보 위치에 처음 닿는 클릭이 곧바로 깨끗한 더블클릭이 되게 함. **주의**: 이건 확정된 원인이 아니라 가설 기반 수정 — 다음 실행에서 `title_dbl`이 먼저 시도됐을 때 상세 진입에 성공하는지로 가설 자체를 검증해야 함.
+
+47. **[✅ 2026-07-07, 사용자 관찰 — title_dbl 우선 순서 변경으로 이슈 46 가설 검증됨] 더블클릭 우선 순서가 실제로 효과 있음이 확인됨** — 순서 변경 직후 실행에서 `text_pos:title_dbl` 클릭 한 번 만에 곧바로 "상세 OK"로 진입 성공(로그: `투표[1/1]_제목_클릭 | ... | 상세 OK text_pos ... (text_pos:title_dbl)`). 이슈 46의 가설(앞선 단일클릭들이 더블클릭 판정을 방해)이 사실상 맞았던 것으로 보인다.
+48. **[✅ 2026-07-07, 실사용자 지적] "이전 댓글 보기" 버튼을 한 번도 못 찾아 0회 클릭으로 "전체 로드 완료" 오판** — 상세 진입은 성공했는데(이슈 47) 그 직후 1단계가 클릭 0회 만에 "미발견 → 완료 간주"로 끝나버림. 사용자 지적: "OCR에서 '이전 댓글 보기'를 '이전 덧글 보기'로도 인식하는 것 같다." `find_prev_comment_button_pos`(`ocr.py`)가 "댓글"이라는 **정확한 글자**만 찾고 있었는데, 문서에 이미 "댓글"→"닷글" 오인식 사례가 기록돼 있었고(ocr.py 모듈 docstring) 이번엔 "덧글"까지 확인됨. **수정**: `COMMENT_WORD_VARIANTS = ("댓글", "덧글", "닷글", "댔글")` 상수를 `ocr.py`에 추가해 `find_prev_comment_button_pos`가 이 변형들을 모두 인정하도록 수정. `talkboard.py`의 `_texts_have_detail_signal`(상세 화면 판별의 "댓글"+"보기" 단어조합 폴백)도 같은 상수를 쓰도록 통일. **주의**: 실기기 재검증 필요 — 다음 실행에서 "이전 댓글 보기"가 정상적으로 여러 번 클릭되는지 확인.
+
+49. **[✅ 2026-07-07, 재현·검증 완료 — 이번 세션의 핵심 원인 버그] `talkboard_screen_state_win` 한 번 호출에서 OCR 기반 조회가 최대 4번 중복 실행돼, (a) 심각한 속도 저하와 (b) "화면엔 상세 문구가 분명히 보이는데 screen이 vote_detail이 아님" 자체 모순을 동시에 유발** — 사용자가 제공한 로그의 `텍스트샘플`에 "이전 덧글 보기 113", "다시 투표하기" 등 상세 화면 문구가 뻔히 보이는데도 `상세화면 미확인`으로 계속 실패하는 걸 보고 재현: `talkboard_screen_state_win`이 자기 텍스트(`texts`)를 한 번 가져온 뒤, 그 안에서 부르는 `vote_detail_open_win(panel_hwnd)`·`vote_list_visible_win(panel_hwnd)`·`_panel_content_score(panel_hwnd)`가 **각자 독립적으로 `_panel_texts(panel_hwnd)`를 다시 호출**하고 있었다 — 즉 한 번의 상태 판별에 OCR 관련 조회가 최대 4번 중복 실행됐다. 이게 (1) 매 폴링마다 불필요하게 3배 가까운 시간을 잡아먹었고(이 함수는 거의 모든 대기 루프의 핵심이라 전체 파이프라인 속도에 직접적 영향), (2) 서로 다른 순간에 캡처된 스냅샷끼리 어긋나면 `text_sample`(첫 호출 결과)엔 상세 문구가 보이는데 `screen` 판정(별도 재조회 결과)은 다르게 나오는 자기모순을 만들었다 — 재현 스크립트로 `_vote_detail_signal_from_texts(texts)`가 해당 텍스트에 대해 `True`를 반환함을 직접 확인, 버그가 "판별 로직 오류"가 아니라 "중복 조회 간 불일치"임을 검증. **수정**: `vote_detail_open_win`/`vote_list_visible_win`/`_panel_content_score`를 각각 texts 인자를 받는 버전(`_vote_detail_signal_from_texts`/`_vote_list_signal_from_texts`/`_content_score_from_texts`)으로 분리하고, `talkboard_screen_state_win`이 자신이 이미 가져온 `texts`/`joined`를 그대로 넘겨 재사용하도록 수정 — 이 함수 안에서의 OCR 관련 조회가 1회로 줄었다(hwnd 기반 공개 함수들은 다른 호출부 호환을 위해 유지). **주의**: 실기기 재검증 필요 — 특히 체감 속도가 실제로 개선됐는지, "상세화면 미확인" 오탐이 재발하지 않는지 확인.
+50. **[✅ 2026-07-07, 사용자 요청] "이전 댓글 보기" 로딩에 네트워크 지연 여유 + 순번1 도달 확인 후 완료 판정** — 사용자 요청: "네트워크 상황에 따라 불러오는데 시간이 걸리니 딜레이를 더 주고, 클릭한 이후에 실제 첫 번째 글까지 오지 않았으면 더 클릭하는 로직 추가해줘." **수정**: (a) 클릭 후 대기(`WAIT_PREV_COMMENT`) 0.3초→0.6초로 확대. (b) 버튼이 연속으로 안 보여 "완료"로 간주하기 직전에, 그동안 OCR로 읽은 댓글 순번(`ocr_seqs_in_view`)의 최솟값이 1(맨 처음 글)에 도달했는지 확인 — 아직 1을 못 봤으면 곧바로 포기하지 않고 1.5초 대기 + 스크롤 후 최대 3회까지 더 재확인한다.
+
+51. **[✅ 2026-07-07, 재현 검증 완료 — 이슈 49를 고쳤는데도 재발한 것처럼 보였던 진짜 원인] 실제로는 상세 화면이 이미 확인됐는데, "날짜를 못 읽어 재시도하다 실패"한 경우도 전부 "상세화면 미확인"으로 잘못 표시되고 있었음** — 사용자가 이슈 49 수정 이후에도 "텍스트샘플에 '다시 투표하기'·'이전 덧글 보기'가 뻔히 보이는데 미확인"이라고 재현 로그를 제공. 직접 `talkboard_screen_state_win`을 그 텍스트로 재현해보니 실제로는 `screen: "vote_detail"`로 **정확히 판정되고 있었다** — 이슈 49는 이미 제대로 고쳐져 있었다. 진짜 원인: `screen == "vote_detail"`이 확인된 뒤에도 `detail_matches_target_date`가 날짜를 확인 못 하면(더블클릭 직후 화면이 살짝 스크롤돼 제목/날짜가 화면 밖으로 밀려난 경우, 텍스트샘플이 댓글 영역만 보여준 것과 일치) 재시도를 계속하다 5회를 다 쓰는데, 이때도 else 분기가 **무조건 "상세화면 미확인"**이라고만 표시해 실제로는 "상세 확인됨, 날짜만 미확인"인 상황과 구분이 안 됐다. **수정**: (a) 날짜를 못 읽어 재시도할 때 패널을 위쪽으로 살짝 스크롤해(`mouse_scroll_at`) 제목이 다시 보이게 만든 뒤 재확인하도록 추가. (b) `saw_detail_screen` 플래그로 "상세화면은 확인됐으나 날짜 미확인"과 "상세화면 자체 미확인"을 로그·반환값에서 구분. **주의**: 실기기 재검증 필요 — 스크롤 방향/양이 실제로 제목을 다시 보이게 하는지 확인.
+
+52. **[✅ 2026-07-07, 실사용자 실행 크래시] `vote_urls.json` 저장 중 `OSError: [Errno 22] Invalid argument`로 전체 스크립트가 죽어 방금 끝낸 방의 결과(151개 URL)까지 파일에 하나도 안 남음** — 751초 걸려 성공적으로 끝낸 방의 진행 상황 저장(`save_progress`, `extract_votes.py`) 도중 예외가 발생했는데, 이 예외를 잡지 않아 프로세스 전체가 죽었다(정확한 근본 원인은 못 밝힘 — OneDrive/백신 등의 순간적인 파일 잠금으로 추정). 그 결과 이미 완료된 방의 결과는 물론 날짜별 파일(`vote_urls/2026-07-07.*`)도 전혀 생성되지 않았다. **수정**: 임시 파일에 쓴 뒤 교체하는 원자적 쓰기로 바꾸고, `OSError`를 잡아 경고만 남기고 다음 방 진행을 계속하도록 함(저장 실패해도 다음 저장 시점에 재시도됨) — 저장 실패가 다시 나더라도 전체 배치가 죽지 않는다.
+53. **[✅ 2026-07-07, 사용자 요청] 닉네임만으로 캐시를 조회해 실패하면(로그에 `nickname=None` 다수) 매번 클릭 — URL에 이미 보이는 blog_id도 함께 활용하도록 개선** — 사용자 설명: 댓글의 "닉네임\n번호 URL" 구조에서 URL 안의 blog_id(예: `5650100`, `hyewon_9897`)를 OCR로 읽어 이미 검증된 캐시와 대조하면, 매번 전체 URL을 클릭해 확인하지 않아도 되고 OCR 인식 자체도 l/I/1·O/o/0 같은 흔한 혼동에 관대해질 수 있다. **수정**: (a) `chat_harvest._extract_url_blog_id()` — 댓글 링크 텍스트에서 `naver.com/{id}/{postId}` 패턴의 id 부분을 추출(참고용, OCR 오독 가능). (b) `BloggerCache.find_by_url_id()` — l/I/1·O/o/0을 동일하게 취급하는 정규화(`_normalize_id_for_match`)로 이미 캐시된 blog_id와 대조, 닉네임이 없거나 못 찾아도 blog_id가 일치하면 클릭 없이 URL 재구성. (c) 로그 메시지도 `신규 닉네임 링크 클릭 시도 (nickname=...)` → `신규 ID 링크 클릭 시도 (ID=..., nickname=...)`로 변경해 둘 다 보이게 함. **주의**: 실기기 재검증 필요 — 특히 fuzzy 매칭이 실제로 다른 사람의 blog_id를 잘못 합치지 않는지(id 길이가 짧거나 흔한 패턴일 경우 오탐 가능성) 확인.
+
+54. **[✅ 2026-07-07, 사용자 지적] "이전 댓글 보기"가 다 끝나면 이미 맨 위인데도 2단계에서 다시 스크롤을 시도함** — 사용자 설명: "이전 댓글 보기를 클릭해서 마지막까지 클릭이 되면 이미 스크롤이 상단으로 올라간 상태라서 스크롤을 시도할 필요없어. 상단에 1이나 2,3과 같은 초기 번호가 보이면 상단이야." **수정**: 2단계 시작 시 먼저 현재 화면의 댓글 순번을 확인해 1~3처럼 이른 번호가 이미 보이면 스크롤 루프 자체를 생략하도록 함.
+55. **[✅ 2026-07-07, 사용자 요청] 같은 글을 가리키는 여러 URL 형태(쿼리스트링·도메인 변형)를 표준 모바일 주소 하나로 통일** — 사용자 예시: `blog.naver.com/{id}/{postId}?photoView=0`, `?referrerCode=1`, 쿼리 없음, `m.blog.naver.com/{id}/{postId}` 4개가 전부 같은 글. **수정**: `blogger_cache.normalize_blog_url()` 추가 — `parse_naver_url`로 (domain, blog_id, post_id)를 뽑은 뒤 항상 `https://m.blog.naver.com/{blogId}/{postId}`로 재구성(쿼리스트링 제거). 클릭으로 새로 확인한 URL에 적용(캐시로 재구성한 URL은 이미 이 형태로 저장돼 있어 해당 없음). blog 도메인이 아니면(클립 등) 원본 그대로 반환.
+56. **[✅ 2026-07-07, 사용자 지적] naver.me 단축 URL의 최종 리다이렉트 주소 대신 중간 단계 주소를 캡처할 위험** — 사용자 예시: `naver.me/GIIDtT7x` → 실제로는 `clip.naver.com/contents?serviceType=CLIP&seedMediaId=...` 로 리다이렉트되는데, 최종 주소를 원함. `click_link_and_resolve_url`(`link_resolver.py`)이 주소창이 "바뀐" 첫 순간의 값을 그대로 반환했는데, 리다이렉트가 그 시점에 아직 안 끝났을 수 있다. **수정**: 첫 변경 감지 후에도 짧게(최대 `max(settle_sec*4, 1.2)`초) 몇 차례 더 읽어, 연속 2회 안 바뀔 때(안정화)까지 확인한 뒤 반환하도록 변경 — 리다이렉트가 계속되면 매번 최신값으로 갱신.
+57. **[✅ 2026-07-07, 사용자 요청 — 부분 대응] 150개 URL 추출에 13분 소요, 전체 시간 단축 필요** — 이슈 53(ID 기반 캐시 매칭)으로 재방문자의 클릭을 더 줄이고, 이슈 54(2단계 스크롤 생략)로 방마다 불필요한 대기를 줄였다. **주의**: 리다이렉트 안정화 확인(이슈 56)은 클릭 1회당 최대 ~1.2초를 추가하는 트레이드오프라 완전한 해결책은 아님 — 신규 방문자는 클릭이 불가피하고(정확도 우선 원칙), 다음 실행 로그로 실제 개선 폭을 확인해야 추가 튜닝 여부를 판단할 수 있음.
+
+58. **[✅ 2026-07-07, 사용자 요청] 카카오톡 프로세스가 응답 없어지면(이슈 14) 자동 재시작** — 사용자 관찰: 방 1은 톡게시판 패널이 시작부터 끝까지 완전히 빈 화면(공지마커·투표제목 0→0)이었고, 방 2는 검색으로 채팅방을 못 찾았고, 방 3은 `PID UI 루트를 찾지 못함`으로 카카오톡 프로세스 자체가 죽었다 — 회차가 지날수록 증상이 악화되는 패턴. 직전 속도 개선 커밋(이슈 54~57)을 다시 검토했으나 명백한 새 버그는 못 찾음 — `normalize_blog_url`은 순수 문자열 처리, 2단계 스크롤 생략은 읽기 전용 OCR 확인 1회뿐, naver.me 리다이렉트 안정화 확인도 최대 1.2초로 상한이 있어 무한 루프 등의 새로운 결함은 발견되지 않았다. 패턴 자체는 세션 내내 관측된 기존 미해결 이슈 14(장시간·반복적인 자동화 후 카카오톡 또는 Windows 포커스 서브시스템이 불안정해짐, 근본 원인 미확정)와 일치하는 것으로 판단. **수정**: 근본 원인 해결 대신, 사용자 요청대로 자동 복구 추가 — `platform/win/ax.py`에 `restart_kakaotalk()` 추가(카카오톡 실행 파일을 찾아 강제 종료 후 재실행, 새 PID가 뜰 때까지 대기). `vote_extractor.py`의 기존 pid 재탐색 로직이 실패하면(기존엔 여기서 바로 그 방을 포기) Windows에서 이 함수로 마지막 시도를 하나 더 하도록 추가 — 성공하면 그 방부터 이어서 진행, 실패하면 기존과 동일하게 그 방만 건너뜀. **주의**: 실기기 재검증 필요 — 특히 (a) 카카오톡 실행 파일 경로를 못 찾는 환경이 있는지, (b) 강제 종료가 사용자의 다른 작업(임시 저장 안 된 메시지 등)에 영향 없는지 확인.
+
+59. **[✅ 2026-07-07, 사용자 요청 — 신규 기능] 반자동(수동 준비) 모드 추가** — 사용자 지적: "방 열기~투표 상세~전체 댓글 로드까지 과정이 길어서 중간 한 번이라도 오류가 나면 하나도 안 되는 문제가 있다." 자동화 경로(STEP1~6 + 이전 댓글 전체 로드 + 맨 위 스크롤)가 길고 여러 단계에 걸쳐 있어, 이번 세션 내내 관측된 것처럼 중간 어느 한 곳(탭 전환, 카드 클릭, 톡게시판 렌더링 등)만 실패해도 방 전체가 URL 0건으로 끝나는 근본적인 취약점이 있었다. **추가**: `extract_votes.py --manual` 플래그 — 방 열기~투표 상세 진입~"이전 댓글 보기" 전체 로드~맨 위 스크롤까지는 사용자가 직접 준비하고, Enter를 누르면 그 시점의 화면부터 URL만 자동으로 추출한다(다음 방도 동일하게 사용자가 준비 후 Enter). 구현: (a) `load_comments_and_harvest_urls_via_click`에 `skip_prep` 파라미터 추가 — True면 1·2단계(이전 댓글 전체 로드, 맨 위 스크롤)를 건너뛰고 3단계(현재 위치부터 훑기)만 수행. (b) `chat_harvest.harvest_urls_from_current_screen()` — STEP1~6 전부 생략, 현재 화면에서 링크만 훑고 방 정리(창 닫기)도 하지 않음(다음 방도 사용자가 직접 준비하므로). (c) `vote_extractor.extract_all_rooms_manual()` — rooms.json 순서대로 "이 방/패턴을 준비하세요" 안내 후 `input()`으로 Enter 대기, 기존 재개(resumable) 스킵 로직(이슈 44, 날짜 인식 포함)도 그대로 적용. **주의**: 실기기 재검증 필요 — 특히 사용자가 준비 상태를 다르게 해석했을 때(예: 맨 위까지 다 못 올라간 상태에서 Enter) 결과가 부분적으로만 나올 수 있음(자동 검증 수단이 없음 — 사용자 책임).
+
+60. **[✅ 2026-07-07, 사용자 지적 — 캐시 매칭 기준 정정] 캐시 매칭이 여전히 닉네임을 거쳐가고 있었음 — ID 대 ID로만 매칭해야 함** — 이슈 53에서 blog_id 기반 매칭(`find_by_url_id`)을 추가했지만, 실제 조회 순서는 **닉네임 우선**(`cache.get(nickname)`) → 실패 시에만 id 기반 폴백이었다. 사용자 지적: "OCR에서 인식된 닉네임하고 비교하면 안 되고, OCR에서 인식한 URL 안에 있는 id와 캐시에 있는 id·ocr_id를 매칭하는 게 맞다. 클릭해서 정상 접속되면 접속된 주소의 id와 당시 OCR이 인식한 id를 캐시에 담아서 사용한다." **수정**: (a) `blogger_cache.py` — `BloggerEntry`에서 `nickname` 필드 제거, `blog_id`(클릭으로 검증된 실제 ID)와 `ocr_id`(그 검증을 유발한 클릭 당시 URL 텍스트에서 OCR이 읽은 id, 부정확할 수 있음) 두 필드만 남김. 캐시 딕셔너리 키도 닉네임이 아니라 검증된 `blog_id` 자체로 변경. `_ensure_id_index()`가 `blog_id`뿐 아니라 `ocr_id`도 함께 정규화해 역인덱스에 포함시켜, 같은 사람의 글을 OCR이 이전과 비슷하게 잘못 읽어도 매칭되도록 함. `get(nickname)`/`_nickname_key()` 제거. (b) `chat_harvest.py`의 `harvest_links_in_view()` — 닉네임 캐시 조회(`cache.get(nickname)`) 분기를 완전히 삭제, `cache.find_by_url_id(url_id)` 하나만 남김. 클릭 성공 시 `cache.remember(nickname, url=resolved)` → `cache.remember(resolved, ocr_id=url_id)`로 변경 — 닉네임 대신 그 클릭을 유발한 `url_id`(클릭 전 OCR 판독값)를 저장. 닉네임 변수 자체는 `processed_rows` 중복 방지·트레이스 로그용으로만 남김(매칭에는 미사용). 기존 `blogger_cache.json`(닉네임 키 + blog_id 형식)은 `blog_id` 필드가 그대로 있어 새 `_ensure_id_index()`가 여전히 읽어 활용할 수 있음(재구성 스크립트 불필요, 직접 재현으로 확인). **주의**: 실기기 재검증 필요 — ocr_id 기반 매칭이 실제로 클릭 횟수를 더 줄이는지, 서로 다른 사람의 blog_id가 우연히 같은 ocr_id로 오매칭되지 않는지 확인.
+
+61. **[✅ 2026-07-07, 실사용자 검수 대조로 확인 — 정량적 원인 규명] 추출된 313개 중 약 10%(32개)가 최종 주소가 아닌 naver.me/m.site.naver.com 같은 리다이렉트 중간 주소로 캡처됨** — 사용자가 "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요" 방을 직접 검수한 313개 URL을 제공, `vote_urls.json`의 같은 방 결과(309개)와 blog_id·post_id·clip seedMediaId 기준으로 전수 대조: 32건이 사용자 목록엔 `clip.naver.com/contents?...seedMediaId=...` 최종 주소로 있는데 내 추출 결과엔 대응하는 항목이 아예 없고(누락), 대신 `naver.me/...`(31건)·`m.site.naver.com/...`(1건) 형태의 **리다이렉트 중간 주소**가 32개 그대로 남아 있었다 — 개수가 정확히 대응(32=32)해 "각기 다른 원인"이 아니라 **하나의 동일한 버그**로 확인됨. 원인: `click_link_and_resolve_url`(`platform/win/link_resolver.py`)의 리다이렉트 안정화 로직(이슈 56)이 주소창이 "바뀐" 뒤 최대 `max(settle_sec*4, 1.2)`=1.2초 동안 2회 연속 무변화면 그 값을 최종으로 확정했는데, naver.me가 **한 번이 아니라 naver.me → m.site.naver.com → clip.naver.com처럼 두 단계 이상**을 거치는 경우 두 번째 홉이 아직 안 끝난 채로 1.2초가 지나버려, 중간 도메인 주소가 "안정된 값"으로 오인되어 그대로 캡처됐다. **수정**: `_TRANSIENT_REDIRECT_MARKERS = ("naver.me", "m.site.naver.com")` 추가 — 현재 주소가 이 목록에 속한 임시 중계 도메인이면 "안정화(2회 무변화)"를 최종 확정 신호로 믿지 않고, 도메인이 바뀌거나 넉넉한 상한(`max(timeout, 6.0)`=6초)에 도달할 때까지 계속 폴링하도록 변경 — 이미 최종 도메인(blog/clip 등)에 도착한 경우는 기존과 동일하게 빠른 1.2초 안정화 확인을 그대로 쓴다(정상 케이스 속도엔 영향 없음). **주의**: 실기기 재검증 필요 — 특히 (a) 6초 상한 안에도 리다이렉트가 안 끝나는 극단적으로 느린 케이스가 있는지, (b) `m.site.naver.com` 외에 또 다른 중간 도메인이 있는지(다음 검수 대조로 추가 발견 가능).
+
+62. **[⚠️ 2026-07-07, 실사용자 검수 대조로 발견 — 원인 미확정, 소수 사례] 같은 블로거의 실제 글과 다른, 존재하지 않는 postId로 URL이 잘못 재구성된 사례 3건** — 같은 313개 대조 중 발견: `love204love`·`sunny94-`·`baridegi12` 세 블로거에서, 사용자 목록엔 없는 postId 조합의 URL이 추출 결과에 **추가로** 나타남(예: `sunny94-`는 사용자 목록엔 `224333258427` 하나뿐인데 내 결과엔 그 외에 `224338474738`도 있었음). `baridegi12`는 한 술 더 떠 사용자 목록의 진짜 postId(`224337980534`)가 아예 빠지고 엉뚱한 postId(`224339070828`)로 대체됨. 가설: `_extract_trailing_post_id`가 word 단위로 정확히 12자리 숫자만 골라 안전하다고 설계됐지만(이슈 53), winocr이 y좌표 근접도로 행을 묶을 때 **서로 다른 두 댓글이 한 후보로 합쳐지면** 그 안에 12자리 숫자가 2개 이상 섞여 들어가 엉뚱한 쪽이 선택될 수 있다 — 특히 같은 사람이 짧은 간격으로 연속 댓글을 남긴 경우 근접도가 높아 이 위험이 커진다. **현재 상태**: 확정된 근본 원인이 아니라 정황상 가장 유력한 가설 — 이 3건에 대한 실제 OCR 원문(행 그룹 구성)이 로그로 남아있지 않아 직접 재현하지 못했다. 전체 313개 중 3개(≈1%)로 이슈 61(≈10%)보다 훨씬 작은 비중. **다음 조치 제안**: 재현을 위해 `harvest_links_in_view`의 캐시-재구성 분기(`chat_harvest.py` 약 2962행)에 `trace()`로 어떤 행의 어떤 words에서 post_id를 뽑았는지 남기면, 다음 실행에서 문제 재발 시 정확한 원인(행 병합 여부)을 바로 확인할 수 있음 — 사용자 확인 후 진행.
+
+63. **[✅ 2026-07-07, 사용자 요청] 이슈 62 재현용 trace 로그 추가 + 결과 txt에 번호·닉네임 표시** — 사용자 요청 두 가지: (a) "트레이스 로그를 추가해줘, 내가 추출한 것처럼 링크 앞에 숫자를 넣어 두면 좋고." (b) "내가 보유한 id와 닉네임 조합 json 파일을 별도로 만들어 준 것을 프로그램에도 줄 테니까, 거기 있는 아이디의 경우 링크 뒤에 닉네임을 표시해줘." **추가**: (a) `chat_harvest.harvest_links_in_view()`의 캐시 재구성 분기(이슈 60/62 관련 코드)에 `trace("캐시_재구성 url_id=... blog_id=... post_id=... words=... -> url")` 추가 — 다음 실행에서 이슈 62(엉뚱한 postId로 재구성되는 사례)가 재발하면, 그 순간의 원본 OCR words가 로그에 그대로 남아 winocr이 서로 다른 두 댓글 행을 하나로 잘못 묶었는지 바로 확인 가능. (b) `kakaotalk_rpa/id_nickname_map.py` 신규 — 프로젝트 루트의 `id_nickname_map.json`(형식: `{"blog_id": "닉네임"}` 평면 딕셔너리, 파일 없으면 조용히 건너뜀)을 읽는 `IdNicknameMap` 클래스. `extract_votes.write_date_url_files()`가 날짜별 `.txt` 파일을 쓸 때 각 줄에 `번호. URL [닉네임]` 형식(사용자가 검수용으로 보내준 목록과 동일 형식)으로 적도록 수정 — blog_id가 `id_nickname_map.json`에 있으면 URL 뒤에 닉네임을 붙이고, 없으면(클립 등) 번호만 붙인다. **JSON 파일(`vote_urls/*.json`, `vote_urls.json`)의 `urls` 배열은 프로그램이 계속 참조하는 데이터라 번호·닉네임 없이 순수 URL 그대로 유지** — 사람이 보는 `.txt`에만 적용. **주의**: `id_nickname_map.json`은 아직 실제 파일이 없음 — 사용자가 보유한 파일을 이 경로/형식에 맞게 저장하면 바로 적용됨(형식이 다르면 알려주면 로더를 맞춘다).
+
+64. **[✅ 2026-07-07, 실사용자 trace 로그로 진단 — 수동 모드 전용 버그] 수동 모드에서 창 크기·위치가 자동 모드와 달라 스크롤이 전혀 안 먹혀 9개만 추출됨** — 사용자 제공 로그(방 "🐳블로그,티스토리 3포방🐬공감, 좋아요"): "훑기 2회차"·"3회차"·"4회차"가 URL 9개/순번 1개/캐시 4·신규 5로 **완전히 동일**하게 3회 연속 반복되다 "더 이상 새 URL·순번 없음"으로 종료됨 — 스크롤을 여러 번 시도했는데도 화면 내용이 단 한 글자도 안 바뀐 것. 원인: `_vote_comment_scroll_center`가 스크롤 클릭 좌표를 패널 **높이의 62% 지점**(고정 비율)으로 계산하는데, 이 값은 자동 모드가 `win32_ui.prepare_kakaotalk_window`로 창 크기·위치를 항상 고정된 값으로 맞춰놓기 때문에 경험적으로 맞았던 숫자다 — 수동 모드는 사용자가 임의 크기·위치로 남겨둔 창을 그대로 쓰므로, 같은 62% 지점이 (창 높이 비율이 다르면) 댓글 목록이 아닌 다른 영역(예: 상단 투표 카드 배너처럼 스크롤이 안 되는 정적 영역)에 떨어져 스크롤 클릭 자체가 아무 효과가 없었던 것으로 추정. **수정**: `_vote_comment_scroll_center(pid, *, y_fraction=0.62)`에 비율 파라미터 추가. `harvest_batch_with_scroll()`이 한 비율로 스크롤했는데도(`scroll_steps_per_batch`회 시도) URL·순번이 전혀 안 늘면, 그 지점이 틀렸다고 보고 다른 비율(0.5 → 0.75 → 0.4 순)로 재시도하도록 변경 — 자동 모드는 첫 시도(0.62)에서 항상 성공하므로 기존과 동일한 속도·동작 유지, 수동 모드에서만(첫 지점이 안 맞을 때만) 추가 재시도 비용이 발생한다. **주의**: 실기기 재검증 필요 — (a) 이 방의 실제 창 크기로 재시도 비율(0.5/0.75/0.4) 중 실제로 맞는 게 있는지, (b) 그래도 다 안 맞는 극단적인 창 크기가 있다면 OCR로 실제 댓글 목록 시작 위치를 찾는 더 근본적인 방식이 필요할 수 있음(이번엔 손대지 않음 — 재시도만으로 해결되는지 먼저 확인 필요).
+
+65. **[✅ 2026-07-07, 실사용자 로그 대조로 확인 — 수동 모드의 핵심 안전장치 누락] 서로 다른 두 방을 준비하라고 안내했는데 두 번째 방 결과가 첫 번째 방과 URL 192개까지 완전히 동일하게 나옴 — 같은 화면을 두 번 스캔한 것으로 확인** — 사용자가 "🐳블로그,티스토리 3포방🐬공감, 좋아요"(패턴 `참여&투표`)를 준비하라는 안내 후 실행한 결과가, 직전에 처리된 "네이버클립, 블로그, 티스토리 공감&댓글&체류"(패턴 `참여 1★/2★/3★ 공감+2분체류`)의 결과와 blog_id·post_id·순서까지 **완전히 동일**했다(둘 다 192개, 캐시 148/신규 113). `rooms.json`을 직접 확인한 결과 두 방은 이름·패턴이 명백히 다른 별개 등록이라(이슈 26의 "완전 중복 등록"과는 다른 케이스), 데이터 자체의 중복이 아니라 **실행 중 실수**로 추정 — 수동 모드는 사용자가 Enter를 누르면 화면에 무엇이 떠 있든 그대로 믿고 수집을 시작하므로, 방을 제대로 못 바꾼 채(또는 이전 방을 그대로 열어둔 채) Enter를 누르면 이런 사고가 나도 프로그램이 전혀 알아챌 방법이 없었다. **함께 확인된 부수 효과(성능)**: 이번 실행이 직전 실행(799초)보다 훨씬 빨랐던(329초) 이유도 이걸로 설명됨 — 같은 내용을 다시 스캔하다 보니 `blogger_cache.json`에 모든 blog_id가 이미 있어 클릭(브라우저 왕복 1.3~4초) 없이 캐시 재구성(수십 ms)만으로 대부분 해결됐기 때문이지, 알고리즘 자체가 빨라진 게 아니다 — 진짜 새로운 방/내용이면 이 정도 속도 향상은 기대하기 어렵다. **수정**: `chat_harvest.check_current_screen_vote_title(pid, title_patterns)` 신규 — Enter를 누른 직후 톡게시판 패널의 현재 화면 텍스트에 그 방에서 기대하는 `title_patterns` 중 하나라도 포함되는지 확인한다. 안 보이면 경고를 출력하고("이전 방을 그대로 열어둔 채 Enter를 누른 건 아닌지 확인해주세요") 현재 화면 텍스트 일부도 함께 보여준 뒤, 한 번 더 Enter를 눌러야 계속 진행되도록(`extract_all_rooms_manual`, `vote_extractor.py`) — 확인 자체가 불확실하면(패널을 못 찾는 등) 과탐보다 통과가 안전하므로 그냥 통과시킨다. **주의**: 실기기 재검증 필요 — 특히 패턴 문구를 OCR이 못 읽어 정상 화면인데도 경고가 뜨는 오탐이 얼마나 자주 나오는지 확인 필요(오탐이 잦으면 매번 Enter를 두 번 눌러야 해 번거로워짐).
+
+66. **[✅ 2026-07-07, 사용자 지적 — 방별 URL 개수가 실제 화면보다 적게 나옴] 방에서 192개를 찾았는데 결과 파일엔 158개만 나옴** — 원인: `extract_votes.group_urls_by_date`가 "같은 URL은 날짜 안에서 한 번만" 세는 중복 제거를, 하루 총계뿐 아니라 **방별 목록에도 똑같이 적용**하고 있었다 — 여러 방을 같은 날 처리하면 중복 제거용 집합(`_seen`)을 모든 방이 공유해서, 이 방이 실제로 찾은 URL이라도 **그날 먼저 처리된 다른 방**에서 같은 URL이 이미 나왔으면 이 방의 목록에서는 빠져버렸다. 실사용자 사례(이슈 65)처럼 같은 블로거가 같은 글을 여러 "포방"에 동시에 올리는 경우가 흔해서 흔히 발생하는 격차(192개 중 34개가 다른 방 몫으로 이미 잡혀 빠짐). **수정**: 정책을 명확히 분리 — (a) `urls`/`url_count`(하루 총계)는 기존대로 날짜 전체에서 한 번만 세고, (b) `rooms[].urls`(방별 목록)는 그 방에서 실제로 찾은 URL을 다른 방과 겹쳐도 걸러내지 않고 전부 그대로 담도록 변경(사용자 선택: "방마다 실제로 찾은 전체 목록 표시"). 스모크 테스트로 하루 총계는 중복 제거되고 방별 목록은 겹침 허용됨을 확인함.
+
+67. **[✅ 2026-07-07, 실사용자 로그 지적] 수동 모드가 방 하나에 투표 카드가 여러 개(count>1) 있는 경우를 처리하지 못함 — 첫 번째 패턴만 추출하고 바로 다음 방으로 넘어감** — 사용자 지적: `rooms.json`의 "네이버클립, 블로그, 티스토리 공감&댓글&체류" 방은 `title_patterns`가 `["참여 1★ 공감+2분체류", "참여 2★ 공감+2분체류", "참여 3★ 공감+2분체류"]` 3개(`count: 3`)로, 서로 다른 투표 카드 3개를 각각 준비해서 추출해야 하는데 — 로그를 보면 첫 번째 패턴("참여 1★...")만 처리한 뒤 바로 다음 방("💟 공감 좋아요...")으로 넘어가버렸다. 원인: 자동 모드는 `title_patterns`가 여러 개면 "패턴마다 최신 1개씩" 찾아 전부 순회하도록(`extract_vote_urls_for_room`) 설계돼 있는데, `extract_all_rooms_manual`은 방마다 준비~Enter~추출을 **딱 한 번만** 하고 다음 방으로 넘어가, 패턴이 여러 개인 방은 첫 카드만 추출되고 나머지는 시도조차 안 됐다. **수정**: `extract_all_rooms_manual`이 `settings.title_patterns` 각각에 대해 "이 패턴을 준비하세요 (N/전체)" 안내 → Enter 대기 → 그 화면만 추출을 반복하도록 변경 — 패턴이 여러 개(N>1)면 매번 "Enter 누르면 시작" 전에 몇 번째 패턴을 준비해야 하는지 표시하고, 화면 검증(이슈 65)도 그 패턴 하나로만 확인한다. 한 패턴에서 오류가 나도 나머지 패턴은 계속 시도하고, 전부 끝나면 결과를 하나의 방 결과로 합친다(votes 배열에 패턴별로 각각 담김). title_patterns가 없거나 1개인 방은 기존과 동일하게 한 번만 진행. **주의**: 실기기 재검증 필요 — 특히 3번 모두 "화면 검증 경고"가 정상적으로 각 패턴에 맞게 뜨는지 확인 필요.
+
+68. **[✅ 2026-07-07, 사용자 지적] link.naver.com/bridge?url=... 도 naver.me처럼 한 번 더 리다이렉트되는데 중간 주소로 캡처됨** — 사용자 예시: `link.naver.com/bridge?url=...%2Fclip.naver.com%2Fcontents%3F...` 형태로 캡처됐는데, 실제로는 한 번 더 `https://clip.naver.com/contents?recType=CLIP_PC&recId=...` 최종 주소로 리다이렉트된다. 이슈 61에서 naver.me·m.site.naver.com은 최종 도착 전 중계 도메인으로 인식하도록 처리했지만 link.naver.com은 그 목록에 없어 같은 문제가 재발했다. **수정**: `platform/win/link_resolver.py`의 `_TRANSIENT_REDIRECT_MARKERS`에 `"link.naver.com"` 추가 — 이제 주소가 이 도메인에 머물러 있는 동안은 "안정화" 판정을 믿지 않고 도메인이 바뀌거나 상한(6초)에 닿을 때까지 계속 폴링한다. `_is_transient_redirect()`로 실제 예시 URL을 재현해 정상 인식되는 것 확인. **주의**: 실기기 재검증 필요.
+
+69. **[✅ 2026-07-07, 사용자 요청 — 신규 기능] 투표 카드별 종료시간(end_times) 인식 — 종료 전 중간 추출은 이어붙이고, 종료 후에야 "완료" 처리** — 사용자 요청: 투표마다 종료시간이 있는데, 종료 전(예: 9시 마감인데 5시·8시처럼) 몇 번을 다시 추출해도 이전 결과에 이어붙이고 싶고, 종료시간이 지난 뒤에야 "투표완료"로 확정해 그 다음부터는 건너뛰고 싶다는 것. 패턴마다(count>1인 방은 카드마다) 종료시간이 다를 수 있어(사용자 확인) `title_patterns`와 같은 순서로 매칭되는 `end_times`(형식: `"HH:MM"`, 24시간제, 오늘 날짜 기준)를 도입. **구현**: (a) `room_registry.VoteSettings`에 `end_times: List[str]` 필드 추가(`title_patterns`와 나란히 파싱/직렬화). (b) `vote_extractor._is_after_end_time(end_time, now=...)` — 오늘 날짜 기준 그 시각이 지났는지 확인. (c) `vote_extractor._merge_urls(prior, new)` — 이전 결과 뒤에 신규 URL 중 중복 아닌 것만 이어붙임(대소문자 무시 중복 판정). (d) `extract_all_rooms_manual`: `end_times`가 있는 방은 기존 방-단위 완료 스킵(`_room_is_done`)을 건너뛰고, 패턴(투표 카드)마다 개별적으로 — 종료시간이 지났고 이전 결과가 있으면 `[투표완료 — 종료시간 HH:MM 경과, URL N개로 마감]` 로그만 남기고 재준비 없이 이전 결과를 그대로 재사용, 아직 안 지났으면 평소처럼 준비~Enter~추출하되 이전 URL과 새로 찾은 URL을 합쳐 저장(`이전 N개 + 신규 M개` 로그). `end_times`가 없는 방(대다수)은 기존 동작 100% 그대로. **사용법**: `rooms.json`에서 해당 방의 `votes`에 `"end_times": ["21:00"]`(단일 패턴) 또는 패턴 개수만큼(`["17:00", "19:00", "21:00"]`)을 추가하면 적용됨. **검증**: 시나리오 3가지(종료시간 경과+기존결과 있음 → 완료 재사용, 종료시간 전+기존결과 없음 → 신규 추출, 종료시간 전+기존결과 있음 → 병합)를 모두 모킹 시뮬레이션으로 직접 재현해 정상 동작 확인함. **주의**: 실기기 재검증 필요.
+
+70. **[✅ 2026-07-07, 실사용자 로그로 정확한 원인 확인 — 자동 모드 전용 버그] 6개 투표 카드 중 엉뚱한 카드가 클릭됨 — OCR 인식 문제가 아니라 날짜 표기 형식 불일치로 후보가 전부 탈락한 것이 원인** — 사용자가 "네이버클립, 블로그, 티스토리 공감&댓글&체류" 방(3개 패턴, count=3)을 자동 모드로 돌렸는데 "참여 1★ 공감+2분체류"(219명, 목록 맨 아래)가 아니라 전혀 다른 "참여1★공감+댓글 인원30명마감"(21명, 위에서 3번째)이 클릭됨. 요청받은 `steps` 로그의 `"투표_후보_선정"` 단계를 보니 결정적 단서 발견: `"목록(최신순) ['__row_0', '__row_1', ..., '__row_5'] → 선택 ['__row_1']"` — **후보가 실제 OCR 텍스트가 아니라 좌표 추정 더미(`__row_N`)였다.** 이건 `list_talkboard_vote_cards_win`(`platform/win/talkboard.py`)이 UIA도 OCR 행-매칭도 실패했을 때 쓰는 최후의 좌표 폴백인데, 이 경로로 넘어가면 `select_vote_cards`가 title_patterns를 **아예 무시하고** 좌표 인덱스 하나만 보고 클릭한다(그 방 화면에서 `__row_1`이 우연히 3번째 카드 위치와 맞아떨어져 엉뚱한 카드가 클릭된 것). 왜 OCR 행-매칭이 실패했는지 추적: 앞선 "투표_목록_조회" 단계는 "텍스트 6건"이라고 남겨 OCR 자체는 6개 제목을 전부 정확히 읽어냈음을 확인 — 그런데 그 6개 전부가 `is_vote_list_title()`의 날짜 형식 검사(`\d{1,2}/\d{1,2}`, 즉 "07/06" 같은 슬래시 표기만 인정)를 통과하지 못해 **후보에서 전부 탈락**했다. 이 방의 투표 카드는 날짜를 슬래시가 아니라 "7월 7일"(한글 표기)로 표시하는 것으로 확인됨(count>1 다중 패턴 방에서 쓰는 UI 템플릿 차이로 추정) — 그래서 실제로는 OCR 인식률 문제가 아니라, **날짜 표기 형식 가정이 이 방의 실제 표기와 달랐던 것**이 근본 원인. `is_vote_list_title(...)`로 직접 재현해 실제 문제의 텍스트("7월 7일 ★참여 1★ 공감+2분체류")가 기존 코드에서 탈락하고 수정 후 통과함을 확인, 오답 카드("7월 7일 ★참여1★공감+댓글 인원30명마감")는 여전히 올바르게 거부됨도 함께 확인. **수정**: `is_vote_list_title`의 날짜 검사를 `\d{1,2}/\d{1,2}` 단독에서 `\d{1,2}/\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일`(슬래시 또는 한글 표기 둘 다 인정)로 확장. **주의**: 실기기 재검증 필요 — 이 수정으로 OCR 행-매칭 경로가 정상 작동해 `__row_N` 폴백 자체를 안 타게 되는지 확인 필요. 같은 파일의 `_VOTE_DATE_IN_TITLE`(날짜 값 자체를 추출하는 별도 정규식, `talkboard.py:41`)도 슬래시 형태만 인정하는 동일한 한계가 있으나, 이번 방은 `target_date`/날짜 기반 매칭을 안 쓰는 구조라 실제로 영향받지 않아 이번엔 손대지 않음 — 날짜 기반 매칭(`target_date`)을 쓰면서 한글 날짜 표기를 쓰는 방이 나오면 그때 같이 고쳐야 함(잠재 리스크로 기록).
+
+71. **[✅ 2026-07-07, 실사용자 재현 로그로 확인 — 이슈 70의 진짜 두 번째 원인] 이슈 70 수정(날짜 형식) 후에도 같은 증상 재발 — "★" 글자가 OCR로 "*"로 찍혀 title_patterns 매칭이 여전히 통째로 실패** — 이슈 70에서 날짜 형식(슬래시 vs "N월 N일")을 고쳤는데도 사용자가 다시 실행한 로그에서 `"투표_후보_선정"`이 여전히 `['__row_0', ..., '__row_5'] → 선택 ['__row_1']`로 찍혀 원인이 해결되지 않았음을 확인. 이번엔 "투표_목록_조회"가 `"텍스트 6건 · geometry 6행"`으로 날짜 형식 문제는 해소됐음을 보여줬지만, 후보는 여전히 `__row_N` 더미였다 — 즉 날짜 필터는 통과했는데 **다른 필터에서 또 전부 탈락**하고 있었다. 클릭 이후 상세화면 텍스트샘플(`'7월 7일 *참여1*공감+댓글 인원30영마감'`)에서 결정적 단서 발견: rooms.json의 `title_patterns`에는 "★"(별표, U+2605)를 썼는데, **OCR은 이 글자를 "*"(아스키 별표)로 읽고 있었다** — `is_vote_list_title`의 `title_patterns` 포함 여부 검사(`p in text`)가 정확한 문자 일치를 요구해서, "★" 대 "*" 글자 하나 차이만으로 6개 후보 전부가 다시 탈락하고 있었던 것. **수정**: `platform/win/talkboard.py`에 `_normalize_stars()`(★·☆·✻·✳ → "*" 통일) 추가해 `is_vote_list_title`의 title_patterns 비교에 적용. `chat_harvest.py`에도 동일한 `_normalize_stars()`를 추가해 `_matches_patterns()`와 `select_vote_cards()`의 패턴별 정확 매칭 루프(`pattern in title`) 양쪽 모두에 적용 — 이 두 곳도 title_patterns의 "★"를 그대로 비교해 같은 문제를 겪을 수 있었다. 재현 스크립트로 OCR이 "★"를 "*"로 읽은 상황을 그대로 시뮬레이션해 `select_vote_cards`가 정답 3개 카드(참여 1★/2★/3★ 공감+2분체류)를 정확히 선택하고 오답 카드(참여1★공감+댓글 인원30명마감 등)는 정확히 제외함을 확인. **주의**: 실기기 재검증 필수 — 이슈 70·71 두 원인이 함께 있었으니 이번엔 둘 다 해소됐는지 반드시 "투표_후보_선정" 로그가 `__row_N`이 아니라 실제 제목 6개로 나오는지 확인 필요.
+
+72. **[🔧 2026-07-07, 사용자 요청 — 이슈 70·71 적용 후에도 재발, 진단용 trace 추가] "투표_후보_선정"이 여전히 `__row_N`로 찍혀 원인이 남아있음 — 원본 OCR 텍스트 자체를 로그로 남기도록 함** — 이슈 70(날짜 형식)·71(★/* 혼동)을 둘 다 적용한 뒤 재실행한 로그에서도 `"목록(최신순) ['__row_0', ..., '__row_5'] → 선택 ['__row_1']"`이 그대로 나와, 6개 후보가 여전히 전부 탈락하고 있음을 확인. 클릭 이후 텍스트샘플에 "인원30영마감"(명→영 오독)처럼 이 두 이슈로 설명 안 되는 **또 다른 OCR 오독**이 있는 것으로 보이나, 실패한 6개 행의 원본 OCR 텍스트 자체가 로그에 없어(통과한 것만 `found`에 남고 탈락한 행은 조용히 버려짐) 정확히 어느 조건에서 막히는지 더 이상 로그만으로 추측하기 어려웠다. **추가**: `list_talkboard_vote_cards_win`(`platform/win/talkboard.py`)의 OCR 행 구성 루프에 `trace(f"투표목록_행_원문 text={text!r} 통과={passed}")` 추가 — `is_vote_list_title` 통과 여부와 무관하게 **6개 행 전부의 원본 OCR 텍스트**가 다음 실행 로그에 그대로 남는다. **다음 단계**: 사용자가 이 trace 로그를 포함해 다시 보내주면, 정확히 어느 검사(날짜/공감·투표 키워드/패턴 문자열)에서 막히는지 추측 없이 바로 확인 가능.
+
+73. **[✅ 2026-07-07, 실사용자 재현 로그로 확인 — 이슈 70·71·72의 최종 해결, 정확 일치 → 퍼지 매칭으로 전환] `투표목록_행_원문` trace로 6개 행의 원본 OCR 텍스트를 전부 확인 — "★"뿐 아니라 "체류"→"제류", "★"→"十" 등 산발적 오독이 계속 다른 글자에서 매칭을 막고 있었음** — 이슈 72에서 추가한 진단 trace로 정확한 실측 텍스트를 확보: 정답 3개 행이 각각 `'*참여 3十 공감+2분제류'`, `'*참여 2* 공감+2분제류'`, `'*참여 1* 공감+2분제'`로 찍혀 있었다 — "★"가 어떤 행은 "*"로, 어떤 행은 "十"로 다르게 읽혔고("十" 확인 안 됨, 이슈 71에서 미포함), "체류"는 전부 "제류"로 오독됨(이슈 71 이후에도 안 고쳐진 별개 글자). 문자 하나씩 예외를 추가하는 방식(이슈 70·71)은 이 방의 OCR 품질 자체가 산발적으로 나빠 끝이 없다고 판단, **정확 일치(정규화 포함) 방식을 통째로 폐기하고 difflib 유사도 기반 퍼지 매칭으로 전환**. 실측 텍스트로 유사도를 계산해보니 정답 후보는 0.69~0.73, 오답(다른 카드) 후보는 0.26~0.38로 뚜렷이 갈려, 이미 "이전 댓글 보기" 문구 찾기에 쓰던 `find_phrase_pos`의 관례(`min_ratio=0.6`)와 비슷한 0.55를 기준으로 채택. **수정**: (a) `platform/win/talkboard.py` — `is_vote_list_title`의 title_patterns 검사를 `_pattern_match_ratio()`(difflib 유사도) 기반으로 교체, `_STAR_CONFUSION_MAP`에 "十" 추가. (b) `chat_harvest.py` — `_matches_patterns()`도 동일하게 유사도 기반으로 교체, `select_vote_cards()`의 패턴별 정확 매칭 루프를 "미사용 후보 중 이 패턴과 가장 유사도가 높은 것 선택(임계값 이상일 때만)" 방식으로 교체. 사용자가 보내준 **실제 노이즈 섞인 6개 행 텍스트 그대로** `select_vote_cards`에 넣어 재현 — 정답 3개(참여 1★/2★/3★ 공감+2분체류에 해당하는 행)만 정확히 선택되고 오답(클립탭·참여1/2 댓글 인원30명마감)은 전부 제외됨을 확인. **주의**: 실기기 재검증 필수 — 이번엔 실제 문제 텍스트로 직접 재현했으므로 신뢰도가 높지만, 임계값 0.55가 다른 방/다른 OCR 품질에서도 적절한지는 실행으로 확인 필요.
+
+74. **[✅ 2026-07-07, 사용자 지적] 추출된 URL 중간에 뜬금없는 공백이 끼어드는 경우 발견 — `%7B "targetProfileId`(공백 있음)가 정상은 `%7B"targetProfileId`(공백 없음)** — 사용자 예시: recId에 JSON 파라미터가 붙은 clip.naver.com URL에서 `%7B` 바로 뒤에 공백이 하나 끼어 있는 패턴이 여러 건 발견됨. 이런 URL은 `_ALWAYS_CLICK_MARKERS`("servicetype=clip")에 걸려 항상 클릭으로 확인하는 대상인데, 브라우저 주소창의 긴 값을 UIA로 읽을 때 중간에 공백이 섞여 들어간 것으로 추정(URL엔 원래 공백이 있을 수 없음 — 있다면 반드시 `%20`으로 인코딩돼야 함). **수정**: `harvest_links_in_view()`(`chat_harvest.py`)에서 최종 URL을 `ordered`에 담기 직전에 `re.sub(r"\s+", "", url)`로 내부 공백을 전부 제거 — 클릭으로 확인한 URL·캐시로 재구성한 URL 양쪽 다 이 지점을 거치므로 한 곳에서 전부 방어됨. 실제 예시 URL로 직접 재현해 공백이 정상적으로 제거됨을 확인. **주의**: 실기기 재검증 필요.
+
+75. **[✅ 2026-07-08, 사용자 요청] "투표"/"공지" 탭 라벨 OCR 완전일치 실패 시 이전에 성공했던 위치를 기억해서 재사용** — 이전 조사(이슈 목록 정리 중)에서 `find_label_pos`(ocr.py)가 탭 라벨을 **완전 일치**로만 찾아 오독에 가장 취약한 지점으로 지적됨. 사용자 지적: "이 부분은 변하지 않고 항상 고정이 되니까 투표가 인식 안 돼도 위치를 기억해서 처리해줘." **구현**: `platform/win/talkboard.py`에 `_remember_tab_pos`/`_recall_tab_pos` 추가 — OCR로 "투표"/"공지" 라벨을 찾는 데 성공할 때마다 그 위치를 톡게시판 **셸 창 크기 대비 비율**(절대좌표 아님 — 창 크기가 달라져도 그대로 맞도록)로 `win_tab_pos_cache.json`에 저장. 다음번에 OCR 라벨 찾기·보간 폴백이 모두 실패하면, 기존의 고정 캘리브레이션 기본값(`default_shell_px`)으로 바로 넘어가지 않고 **이 기억된 위치**를 먼저 시도(`resolve_vote_tab_click_pos`/`resolve_notice_tab_click_pos`의 새 3순위). 프로세스를 재시작해도 파일에 남아있어 계속 재사용됨. 셸 rect가 달라져도(리사이즈 등) 비율 기반이라 그대로 맞는지 시뮬레이션으로 확인. **주의**: 실기기 재검증 필요 — 특히 아직 한 번도 성공한 적 없는 첫 실행(캐시 파일 없음)에는 효과가 없고 기존 고정 캘리브레이션으로 넘어감(정상).
+
+76. **[✅ 2026-07-08, 사용자 요청] 투표 목록/상세 화면의 날짜 값 추출이 슬래시(MM/DD) 표기만 인정 — "N월 N일" 방에서 날짜 검증이 항상 실패하던 갭 해소** — 이슈 70에서 `is_vote_list_title`은 "N월 N일" 표기도 인정하도록 고쳤지만, 실제 날짜 **값**을 뽑아내는 `_VOTE_DATE_IN_TITLE`(`platform/win/talkboard.py`)과 `chat_harvest.py`의 별도 사본은 여전히 슬래시 전용이라 — "7월 7일" 방은 카드는 찾아도 `detail_matches_target_date`(상세 화면이 원하는 날짜인지 검증) 등 날짜 기반 로직이 항상 실패하는 갭이 남아있었음(이전 인벤토리 조사에서 확인). **수정**: `_VOTE_DATE_IN_TITLE`을 `(\d{1,2})/(\d{1,2})|(\d{1,2})월(\d{1,2})일` 형태로 확장(그룹 1·2=슬래시, 3·4=한글 표기), 어느 쪽이 매칭됐는지 판별하는 `_vote_date_from_match()` 헬퍼 추가, `_extract_vote_title_dates`·`talkboard_screen_state_win`의 primary_date 추출 두 곳 모두 이 헬퍼를 쓰도록 변경. `chat_harvest.py`의 mac/AX 카드 목록 경로에 있던 동일한 슬래시 전용 정규식도 같은 패턴으로 확장. 직접 재현해 "07/06 공감&투표" → "07/06", "7월 7일 참여 1★..." → "07/07"로 둘 다 정상 정규화됨을 확인. **주의**: 실기기 재검증 필요.
+
+77. **[✅ 2026-07-08, 사용자 요청] 카카오톡이 실행 중이 아닐 때 파이썬 트레이스백 대신 안내 메시지만 출력** — 카카오톡을 안 켠 채 실행하면 `find_kakaotalk_pid()`가 `AccessibilityError`를 던지는데, 이게 어디서도 안 잡혀 `extract_votes.py` 최상단까지 전파돼 트레이스백이 그대로 노출됨(사용자 지적: 오류처럼 보이지 않게 해달라). **수정**: `extract_votes.py`의 `main()`에서 `extract_all_rooms_manual`/`extract_all_rooms_resumable` 호출을 `try/except AccessibilityError`로 감싸, 잡히면 `[안내] {메시지}`만 stderr에 출력하고 종료코드 1로 조용히 끝나도록 변경(수동/자동 모드 둘 다 적용). 실제 카카오톡을 건드리지 않는 방식(`kakaotalk_rpa.ax.find_kakaotalk_pid`를 목 처리)으로 재현해 트레이스백 없이 안내 메시지만 뜨는 것 확인. **주의**: 첫 검증 시 목 처리 위치를 잘못 잡아(로컬 import라 `kakaotalk_rpa.vote_extractor.find_kakaotalk_pid` patch가 안 먹음) 실수로 실제 카카오톡에 약 2분간 자동화가 실행된 사고가 있었음(즉시 중단, `--dry-run`이라 결과 파일엔 영향 없었음) — 이후 올바른 위치로 목 처리해 안전하게 재검증함.
+
+78. **[✅ 2026-07-08, 실사용자 스크린샷+로그로 확인] 상세 화면이 뻔히 떠 있는데도 화면 검증(`check_current_screen_vote_title`)이 "패턴 못 찾음" 경고를 냄 — 창을 못 알아본 게 아니라 텍스트 읽기가 OCR로 안 넘어간 것** — 사용자가 캡처를 첨부: 왼쪽 창엔 투표 상세("07/08 수요일 공감&투표", 114명 참여, 댓글 목록에 URL들)가 명확히 보이는데, 경고 로그의 `현재 화면 텍스트 일부`엔 `MoimContentWnd MoimPostWnd 댓글을 남겨보세요. 🌿블로그, 클립 1포방🌿` 4개뿐이었음. 원인 추적: `_panel_texts()`(`platform/win/talkboard.py`)는 비용 때문에 Win32/UIA 텍스트 순회로 **2개 초과**의 텍스트를 찾으면 OCR 캡처를 아예 안 하는데, 이번 경우 `MoimContentWnd`/`MoimPostWnd`(다른 곳에서 패널 종류를 식별하는 **내부 윈도우 클래스명**이지 실제 화면 내용이 아님) 2개 + "댓글을 남겨보세요."(입력창 placeholder) + 방 이름까지 우연히 4개가 잡히면서 "충분한 텍스트를 찾았다"고 오판 — 실제 상세 내용(투표 카드·참여 인원·댓글 목록)은 화면에 분명히 있는데도 OCR로 한 번도 읽지 않고 넘어갔다. **수정**: `_WINDOW_CLASS_MARKERS = ("MoimFeedView","MoimContentWnd","MoimPostWnd")` 상수 추가, `_panel_texts`의 "충분한 텍스트를 찾았는지" 판단에서 이 클래스명 문자열들을 제외하도록 변경 — 이제 이 경우 실질 텍스트가 2개(placeholder+방이름)뿐이라고 정확히 판단해 OCR 폴백이 정상적으로 실행됨을 재현 확인. **주의**: 실기기 재검증 필요.
+
+79. **[✅ 2026-07-08, 실사용자 로그로 확인 — 이슈 73이 만든 회귀, 대다수 일반 방에 영향] 퍼지 매칭 도입(이슈 73) 이후 오히려 가장 단순한 방("공감&투표" 패턴 하나뿐인 방)에서 투표 카드 선택이 실패하기 시작함** — 사용자가 "🌿블로그, 클립 1포방🌿"(패턴 1개 `공감&투표`, count=1)에서 07/04 토요일 카드로 들어갔는데, 로그의 `"투표_후보_선정"`이 또 `['__row_0', ..., '__row_5'] → 선택 ['__row_1']`로 찍힘 — 이번엔 새로 추가한 `투표목록_행_원문` trace로 보니 **첫 번째 OCR 조회(패턴 없음)에선 12개 카드 전부 정상적으로 `통과=True`였는데, 실제 후보 선정에 쓰이는 두 번째 조회(패턴=`['공감&투표']`)에선 정확히 같은 텍스트인데도 전부 `통과=False`**로 뒤집힘. 직접 재현해 원인 확정: `_pattern_match_ratio()`가 `SequenceMatcher(pattern, text).ratio()` — 즉 패턴과 텍스트 **전체**의 유사도를 계산하는데, 이 방은 카드 제목이 "07/08 수요일 공감&투표"처럼 패턴("공감&투표", 5자) 앞에 날짜·요일이 붙어 텍스트가 길어지기만 해도(전체 13자) 비율이 0.5까지 떨어져 임계값(0.55)에 미달 — **완전히 정확한 문자열 포함 매칭인데도 텍스트가 조금만 길면 탈락하는** 구조적 결함이었다. 이슈 73에서 검증에 쓴 샘플(참여 1★/2★/3★ 방)은 패턴 자체가 길어(15자 안팎) 이 결함이 가려져 있었을 뿐, **패턴이 짧고 방 이름 등이 붙어 텍스트가 상대적으로 길어지는 대다수의 단순한(패턴 1개) 방에서 광범위하게 재발할 수 있는 회귀**였던 것으로 확인됨. **수정**: `_pattern_match_ratio()`를 "텍스트가 패턴을 얼마나 포함하는가"를 직접 재는 방식으로 교체 — `SequenceMatcher.get_matching_blocks()`로 실제 매칭된 글자 수를 구해 **패턴 글자 수 대비 비율**(`matched / len(pattern)`)로 계산. 텍스트 앞뒤로 다른 글자가 얼마나 붙어있든 영향받지 않고, 패턴 자체가 얼마나 그대로 들어있는지만 본다. 재계산한 결과 이슈 73의 정답 후보는 오히려 더 뚜렷해짐(0.69~0.73 → 0.85~1.0), 오답은 비슷한 수준(0.46 안팎) — 임계값을 `find_phrase_pos`의 기존 관례와 통일해 0.6으로 올림(`platform/win/talkboard.py`·`chat_harvest.py` 양쪽 모두). 두 케이스(단순 방 5개 카드, 다중 패턴 방 6개 카드) 모두 실제 로그 텍스트 그대로 `select_vote_cards`에 넣어 재현 — 단순 방은 5개 카드 전부 정상 인식되고 count=1로 최신(07/08) 카드가 정확히 선택됨, 다중 패턴 방은 여전히 정답 3개만 정확히 선택됨을 확인. **주의**: 실기기 재검증 필요 — 이번엔 두 가지 서로 다른 실측 시나리오로 직접 재현해 검증했지만, 방 종류가 워낙 다양해 다른 조합에서 또 다른 회귀가 없는지 계속 지켜봐야 함.
+
+80. **[🔧 2026-07-08, 사용자 보고 — 진단용 trace 추가, 미해결 이슈 14 계열] "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요" 방에서 "채팅방을 찾지 못했습니다(이름 검증 실패)"로 실패, 원인 미확정** — 1번 방("🌿블로그, 클립 1포방🌿")은 정상 성공(119개 URL)했는데 바로 다음 2번 방에서 방 찾기 자체가 실패함. `open_room_via_chat_filter`(`platform/win/win32_ui.py`)는 4단계 폴백(UIA 좌표 → Win32 hwnd 퍼지 매칭 → 방향키+Enter → 보정 좌표 더블클릭)을 순서대로 시도하는데, 지금까지는 **어느 단계까지 갔다가 왜 실패했는지 로그가 전혀 없어** 4개 중 어떤 단계가 막혔는지, 애초에 필터 목록에 후보가 안 보였는지 아니면 클릭 후 제목 검증만 실패했는지 알 수 없었다. **추가**: 4단계 각각에 `trace()` 추가 — 몇 단계에서 후보를 못 찾았는지/후보를 찾아 클릭까지 했는데 제목 검증만 실패했는지 구분해서 남기고, 마지막(4단계)까지 실패하면 그 시점에 실제로 열려 있는 채팅창 제목 목록(`list_chat_windows`)까지 함께 남긴다. **다음 단계**: 이 방에서 다시 실패하면 이번엔 어느 단계에서 왜 막혔는지 로그로 바로 확인 가능 — 재발 시 로그를 받아 정확한 원인을 짚어야 함(이 방 이름 자체가 이모지+쉼표 구조라 특정 단계의 정규화/매칭 로직과 안 맞을 가능성, 또는 세션 내내 관측된 이슈 14 계열의 일반적인 불안정성일 가능성 둘 다 열려있음).
+
+81. **[✅ 2026-07-08, 사용자 지적] 종료 전 이어서 추출할 때 이미 확보한 부분까지 매번 처음부터 다시 스크롤/추출하게 안내되던 문제** — 이슈 69(종료시간별 병합)는 "이전 결과 + 신규 결과 합치기" 자체는 맞게 동작했지만, 준비 안내 문구가 항상 "이전 댓글 보기를 끝까지 눌러 전체 로드 → 맨 위로 스크롤"이라 고정돼 있어서, 이미 119개를 확보해둔 상태에서 다시 준비해도 사용자가 매번 맨 위(가장 오래된 글)부터 전부 다시 스크롤하게 됐다 — 병합 자체는 정확해도 사용자 입장에선 매번 몇 분씩 같은 구간을 다시 훑어야 하는 비효율이 있었음(사용자 지적: "119까지는 건너뛰고 이후를 추출해야 해"). **수정**: `extract_all_rooms_manual`에서 `end_time_str`이 설정돼 있고 이미 확보한 `prior_urls`가 있으면(=이어서 추출하는 상황) 안내 문구를 바꿔 — "이미 URL N개를 확보해둔 상태입니다 — 맨 위로 스크롤할 필요 없이 **최근 댓글(맨 아래)**까지만 스크롤한 뒤 Enter를 눌러주세요"로 안내. 이 경우엔 화면이 맨 아래로 스크롤돼 투표 제목/패턴 문구가 화면 밖으로 밀려나 있을 수 있어, 화면 검증(`check_current_screen_vote_title`, 이슈 65)도 이 경로에서만 건너뛰도록 함께 수정 — 정상 상황에서 오탐이 나는 걸 막기 위함. 시뮬레이션으로 안내 문구 변경·검증 스킵·병합(119+3=122) 전부 정상 동작 확인. **주의**: 실기기 재검증 필요 — 특히 사용자가 "최근 댓글까지만" 스크롤했을 때 Phase 3의 스크롤 로직이 이미 화면에 있는 내용만으로도 충분히 새 URL을 인식하는지 확인 필요(스크롤할 게 없어도 최초 1회 훑기는 항상 수행되므로 이론상 문제 없음).
+
+82. **[✅ 2026-07-08, 사용자 보고(심각) — 기존에 취합한 URL 119개가 사라지고 새로 모은 10개만 남음] `--room`으로 방 하나만 처리한 실행이 저장할 때 다른 방들의 기존 결과를 통째로 덮어써 지움 — 이슈 81 자체의 버그가 아니라 저장 구조 자체의 결함** — `extract_votes.py`의 `save_progress()`가 `build_payload(current_results, ...)`를 그대로 `vote_urls.json`에 덮어쓰는데, `current_results`는 **이번 실행에서 처리한 방만** 담긴 리스트다. 평소 `--room`으로 방 하나씩 나눠 테스트하던 세션 흐름상: (1) 1번 방만 처리해 119개 저장(파일엔 1번 방만 남음) → (2) 다른 방을 `--room`으로 따로 테스트하면 그 저장이 파일을 "그 방만" 있는 내용으로 다시 덮어써 1번 방의 119개가 통째로 사라짐 → (3) 그 뒤 1번 방을 다시 실행하면 `load_prior_room_results`가 읽을 파일에 1번 방 데이터가 없어 `이전 0개`로 계산되고, 새로 모은 10개만 저장되어 최종적으로 119개가 10개로 대체된 것처럼 보임. `vote_title` 형식 불일치 등 병합 로직 자체의 버그는 아니었음 — 직접 재현(가짜 파일로 1번 방 119개 저장 → 2번 방만 처리해 저장 → 1번 방 prior 조회)해 `load_prior_room_results`가 정확히 빈 값을 반환함을 확인해 이 경로임을 확정. **수정**: `extract_votes.py`에 `_merge_with_prior_rooms()` 추가 — 저장 직전에 출력 파일에 이미 있던 방들 중 **이번 실행이 손대지 않은 방**은 그대로 유지하고, 이번에 처리한 방만 새 결과로 교체해 병합. `save_progress()`(중간 저장)와 최종 저장 양쪽 다 이 병합을 거치도록 통일. 최종 요약 출력도 이번 실행분만 집계하던 걸 저장 직후 파일을 다시 읽어 표시하도록 변경(병합된 실제 총계와 항상 일치하도록). 시뮬레이션으로 "1번 방 119개 저장 → 무관한 2번 방 저장 → 1번 방 여전히 119개로 남아있음 → 다음 실행에서 prior로 정상 조회됨"을 확인. **주의**: 실기기 재검증 필요 — 특히 `--restart`로 특정 방만 초기화하려는 의도로 쓸 때도 다른 방은 그대로 보존되는지 확인.
+
+83. **[🔧 2026-07-08, 사용자 요청 — 진단용 로그 추가] Phase 3 "훑기" 라운드마다 화면상 별다른 동작 없이 ~100초씩 소요, 그 사이 무슨 일이 일어나는지 로그가 없었음** — `harvest_batch_with_scroll()`(`chat_harvest.py`)은 스크롤 지점 후보 4개(`_SCROLL_Y_FRACTIONS`)를 순서대로 시도하며 각각 최대 8회 스크롤+훑기를 반복하는데, 그 안에서 호출하는 `harvest_links_in_view()`가 매번 OCR(`find_url_rows_with_nickname`)을 새로 돌리고(1회당 1초 이상 걸릴 수 있음, 이슈 39/51에서 실측), 새 ID 링크가 있으면 `click_link_and_resolve_url`(최대 4~6초 타임아웃)까지 호출한다 — 이 안쪽 반복 전체에 `trace()`가 하나도 없어서, 스크롤이 실제로 화면을 못 움직이는 상황(예: 이미 맨 아래라 4개 비율 × 8회 = 최대 32번의 OCR 훑기를 전부 허탕치는 경우)이면 화면엔 변화가 없어 보이면서 로그도 안 남는 구간이 수십 초씩 생긴다. **추가(로그만, 동작 변경 없음)**: `harvest_links_in_view()`에 소요시간 로그(0.5초 이상일 때만), 링크 클릭 직후 `resolved` 결과값과 소요시간 로그, `harvest_batch_with_scroll()`의 각 `y_fraction` 시도 시작·포기·성공·전체 실패마다 그 시점까지 누적 경과시간을 남기도록 `trace()` 추가.
+
+84. **[✅ 2026-07-08, 사용자가 이슈 83 로그로 실측 제공 — 즉시 원인 규명 및 수정] "스크롤이 맨 아래로 다 내려가고 링크도 다 모였는데 완료 판정까지 너무 오래 걸림" — 이슈 83에서 추가한 로그로 정확히 확인됨** — 실측 로그(2개 방)에서: 마지막으로 새 URL이 나온 훑기 라운드 이후, "이제 진짜 끝"임을 확정하기 위한 `stable_passes>=2`(연속 2회 무변화) 조건 때문에 이후 라운드가 최소 2번 더 도는데, 이 라운드들이 전부 `harvest_batch_with_scroll()`의 **4개 스크롤 비율(0.62/0.5/0.75/0.4)을 전부 재시도**해 라운드당 60~100초씩(각 비율 최대 3스텝 × OCR 훑기) 걸리고 있었다 — 방 하나당 이 "종료 확정" 구간에서만 150~180초가 그대로 낭비됨. 근본 원인: 첫 라운드에서 4개 비율을 전부 시도하는 건 스크롤 지점이 어긋난 경우를 잡기 위한 안전장치(이슈 41)로 필요하지만, 그 확인이 이미 한 번 끝난 **직후 라운드**(화면 내용이 바뀌었을 리 없는 시점)에도 매번 그 무거운 전체 탐색을 그대로 반복하고 있었다. **수정**: 새 내용을 찾아낸 마지막 비율(`last_good_fraction`)과 직전 라운드가 4개 비율을 전부 허탕쳤는지(`exhausted_last_round`)를 함수 밖(클로저)에 기억해 두고 — 직전 라운드가 이미 전체 탐색으로 "끝"을 확인했다면, 다음 라운드는 마지막으로 통했던 비율 하나만 빠르게(최대 3스텝) 재확인. 그 빠른 재확인에서도 여전히 새 내용이 없으면 "포기"를 유지하고(다음 라운드도 계속 빠른 경로), 도중에 새 댓글이 달려 다시 움직임이 감지되면 즉시 전체 탐색 모드로 복귀. 오프라인 상태 전이 시뮬레이션으로 검증: 라운드1~5(정상 수집, 0.62로 계속 성공) → 라운드6(진짜 끝, 4개 비율 전체 탐색) → 라운드7(빠른 경로, 0.62 하나만) → 라운드8(새 내용 재등장 시 즉시 정상 복귀) 전부 의도대로 동작 확인. **주의**: 실기기 재검증 필요 — 특히 "종료 확정" 구간의 실제 단축 폭(이론상 150~180s → 30~40s)이 실제 로그로도 그대로 나오는지 확인.
+
+85. **[📋 2026-07-08, 사용자 가설 — 코드 확인 결과 이미 해당 사항 없음] "캐시가 방/기간 스코프 없이 영구적으로 ocr_id↔blog_id 매칭을 유지해야 한다"는 지적에 대해 코드 확인** — `blogger_cache.py`를 직접 확인한 결과, 캐시는 **이미** 방·날짜와 무관하게 전역·영구적이다: `blogger_cache.json` 파일 하나에 `blog_id`를 키로 모든 항목을 담고, 새 방/새 날짜를 처리할 때도 그 파일을 그대로 다시 읽어와 쓰며(`BloggerCache.__init__` → `_load()`), 조회(`find_by_url_id`)도 방/날짜 필터 없이 전체 데이터에서 정규화된 id 문자열만으로 매칭한다 — 즉 사용자가 우려한 "같은 방에서만 체크"하는 구조는 아니다. 로그에서 캐시 히트 없이 클릭이 반복되는 진짜 이유는 스코프 문제가 아니라 **추출 단계**: `_extract_url_blog_id(text)`가 `naver.com/{id}/{6자리+ 숫자}` 형태가 OCR 텍스트에 통째로 잡혀야만 후보 id를 뽑아내는데, 로그의 많은 클릭 시도가 `ID=None`으로 찍힘 — 즉 그 댓글 줄에서 URL 텍스트 자체가 OCR로 온전히 안 읽혀(닉네임만 보이는 등) 애초에 캐시에 물어볼 검색어(id_text)가 없는 경우였다. 이 경우는 캐시가 아무리 완전해도 조회 자체가 불가능하다. **조치 없음(확인만)** — 닉네임 기반 매칭은 이전 세션에서 사용자가 명시적으로 배제한 방식(11절 이슈 참조: "닉네임으로는 매칭하지 않는다", OCR 표기가 매번 달라 신뢰 불가)이라, id_text 추출률 자체를 높이는 방향(예: 여러 줄에 걸쳐 잘린 URL 재조합 등)은 별도 논의 후 진행 필요.
+
+88. **[✅ 2026-07-08, 사용자 제보 — URL 패턴 하나 인식 못함] `https://m.blog.naver.com/{blogId}/clip/{번호}` 형태("클립" 글, clip.naver.com 도메인이 아니라 blog.naver.com 안의 클립 형식)가 blog_id 추출·캐시 학습·post_id 인식 세 군데 전부에서 빠져 있었음** — 실측 로그에서 `resolved='m.blog.naver.com/playlikewant/clip/15136892'`, `'...clip/14957113'`처럼 같은 blog_id('playlikewant')의 클립 글 2개가 각각 따로 클릭돼 캐시가 전혀 도움이 안 되는 게 확인됨. 원인 3가지: (1) `blogger_cache.py`의 `_NAVER_URL_PATH_RE`가 `naver.com/{blogId}/{숫자}`만 매칭해 중간에 낀 "clip/"이 있으면 통째로 실패 — 클릭으로 검증까지 끝낸 URL도 `BloggerCache.remember()`가 `parse_naver_url()` 실패로 아무것도 저장 못 하고 조용히 넘어갔음(캐시 학습 자체가 원천 차단). (2) `chat_harvest.py`의 `_URL_BLOG_ID_RE`도 동일한 이유로 OCR 텍스트에서 blog_id 후보를 못 뽑아 캐시 조회 시도조차 안 됐음. (3) 설령 (1)(2)를 고쳐도, `_extract_trailing_post_id`가 정확히 12자리 숫자만 인정하는데 클립 글 번호는 실측 7건 전부 8자리라 여전히 매칭 안 됐을 것. **수정**: `_NAVER_URL_PATH_RE`·`_URL_BLOG_ID_RE` 둘 다 `(?:clip/)?`를 선택적으로 허용하도록 확장하고, `parse_naver_url`이 매칭된 경우 post_id 문자열 자체에 `"clip/"` 접두어를 접어 넣어 반환(`normalize_blog_url`/`BloggerCache.build_url` 등 하위 호출부는 그대로 두고 문자열만 이어붙이면 정확한 주소가 나오게 함). `_extract_trailing_post_id`는 (post_id, is_clip) 튜플을 반환하도록 확장해 — 먼저 기존 12자리(일반 글) 매칭을 시도하고, 없으면 그 줄의 `text`에 "clip"이 보일 때만 8자리("클립" 글)를 시도(일반 글의 다른 8자리 숫자를 오인하지 않도록 "clip" 표시가 있을 때만 허용). 호출부(`harvest_links_in_view`)는 `is_clip`이면 `f"clip/{post_id}"`를 `build_url`에 넘겨 정확한 주소를 재구성. 직접 재현 검증: 클립 URL 파싱·정규화·`remember()`→`find_by_url_id()`→`build_url()` 전체 흐름, `_extract_url_blog_id`/`_extract_trailing_post_id`의 클립·일반 글 양쪽 케이스 전부 정상 동작 확인(일반 글 회귀 없음도 함께 확인). **주의**: 실기기 재검증 필요 — 특히 클립 글 번호가 8자리라는 판단은 표본 7건뿐이라(일반 글 12자리는 20여 건 확인) 다른 자릿수 클립 번호가 나오면 여전히 놓칠 수 있음, 다음 로그로 계속 확인 필요.
+
+87. **[✅ 2026-07-08, 사용자가 이슈 84 적용 후 실측 로그 재제공 — "여전히 줄일 수 있어 보인다"] 빠른 재확인 라운드(이슈 84)도 여전히 미확인 3회를 기다린 뒤에야 포기 — 신뢰도 낮은 근거를 3번씩 재확인할 필요 없음** — 이슈 84로 "직전 라운드가 4개 비율을 다 허탕쳤으면 다음 라운드는 마지막 성공 비율 하나만 재확인"하도록 줄였지만, 그 재확인 자체도 여전히 `no_new_seq_rounds>=3`(미확인 3회 연속)을 요구해 24.5초(초기 harvest 5.2s + 1스텝당 ~5.2s인 OCR 비용 × 3스텝 + 간격)가 걸림. 근본적으로 이 시점엔 직전 라운드가 이미 4개 비율 × 3스텝 = 12번의 독립적인 "무변화" 확인을 마친 뒤라, 같은(이미 신뢰가 검증된) 위치를 또 3번씩 재확인할 근거가 약함 — 최초의 4개 비율 탐색(스크롤 지점 자체가 어긋난 경우를 걸러야 하는 첫 판단, 이슈 41)에서만 3회 기준이 꼭 필요하다. **수정**: `harvest_batch_with_scroll()`에 `miss_limit` 변수 추가 — 전체 탐색(4개 비율)일 땐 기존대로 3, 빠른 재확인(1개 비율)일 땐 1로 낮춤. 이번 로그의 훑기 7회차(빠른 경로) 기준 24.5s → 이론상 약 12~13s로 단축 예상(초기 harvest ~5.2s + 간격 ~2s + 1스텝 harvest ~5.4s). `harvest_links_in_view()` 자체의 OCR 고정비용(~5.2초/회, 화면 내용과 무관)은 이번 최적화 범위 밖 — 이게 현재 구조에서 더는 줄이기 어려운 바닥선. **주의**: 실기기 재검증 필요.
+
+92. **[✅ 2026-07-08, 사용자가 이슈 90 적용 후 실측 로그로 재지적 — "정상적인 경우에도 100초 걸리는 건 설계 문제로 보인다, 안정적인 방식으로 더 줄여"] 이슈 90으로 세션당 1회로 제한한 전체 탐색 자체가 여전히 60~70초** — 실측 로그로 정확히 분해: 훑기4(빠른 경로, 20.3s) → 훑기5(세션 중 유일한 전체 탐색, **65.5s**) → 훑기6(빠른 경로, 12.0s) → 종료, 합쳐서 약 98초. 65.5초의 정체: 대체 비율 3개(0.5/0.75/0.4) × 미확인 3회 기준이라 OCR 1회 ~5초 × 최대 9스텝이 그대로 쌓임. **수정**: 이 전체 탐색은 세션에 딱 한 번만 도는 예외 상황(이미 신뢰하던 위치가 실패했을 때의 최종 확인)이므로, 확인하는 위치 개수(커버리지)는 그대로 3개 다 유지하면서 위치별 "미확인 몇 회에 포기" 기준만 3회 → 2회로 낮췄다(빠른 경로의 1회보다는 여전히 신중함 — 오탐 방지용 최소 2회 확인은 유지). 최대 9스텝 → 최대 6스텝, 이번 로그 기준 65.5s → 추정 40초대(약 42% 단축), 종료 직전 전체 꼬리 구간은 약 98초 → 추정 70초대. 오프라인 상태 전이 시뮬레이션으로 라운드별 분기(첫 정지 시 3비율 모두 miss_limit=2로 시도 → 이후 라운드는 빠른 경로만)가 그대로 정상 동작함을 확인, `py_compile` 통과. **주의**: 실기기 재검증 필요 — 특히 미확인 2회로 낮춘 게 실제로 "스크롤 지점이 진짜 어긋난 경우"를 놓치는 오탐으로 이어지지 않는지 확인 필요(이 안전장치의 원래 존재 이유, 이슈 41).
+
+91. **[✅ 2026-07-08, 사용자 제안 — URL 추출은 lang="ko" 대신 "en"으로] URL 텍스트는 영문/숫자뿐인데 한국어 인식 모델(`lang="ko"`)로 읽어 애매한 글자를 한글/한자 쪽으로 스냅하는 게 "naver.com"이 "貳이TI"처럼 깨지는 근본 원인이라는 지적** — 타당한 가설이라 적용했으나, 먼저 잠재 버그 하나를 발견해서 같이 고쳤음. **발견한 버그**: `platform/win/ocr.py`의 `_raw_ocr()` 캐시(`_cache`, TTL 0.35초)가 `hwnd`만으로 키를 잡고 있어서, 같은 창을 서로 다른 `lang`으로 부르는 호출부가 0.35초 안에 겹치면(예: URL 추출은 새로 "en", 화면 상태 판별/탭 라벨 찾기는 계속 "ko") 엉뚱한 언어로 인식한 결과를 그대로 캐시에서 돌려받는 사고가 날 수 있었음 — `lang`을 섞어 쓰기 전까지는 항상 같은 lang만 썼어서 잠재해 있었지만 드러나지 않았던 버그. **수정**: 캐시 키를 `(hwnd, lang)`로 변경, `invalidate(hwnd)`도 그 hwnd의 모든 lang 캐시를 다 지우도록 수정. 그 다음 `find_url_rows()`(URL 행 찾는 함수)의 기본 `lang`을 `"ko"` → `"en"`으로 변경 — 단, 이 컴퓨터에 영어 OCR 언어팩이 없거나 특정 프레임에서 "en" 인식이 통째로 실패(결과 0건)하면 그 경우에 한해 자동으로 "ko"로 한 번 더 시도하는 안전망을 추가(정상 동작 시엔 추가 OCR 호출 없어 비용 그대로). 오프라인 시뮬레이션(가짜 winocr)으로 (1) en/ko 캐시가 서로 오염되지 않음 (2) 같은 lang 재조회는 캐시 히트로 재캡처 안 됨 (3) invalidate가 두 lang 다 지움 (4) en 실패 시 ko로 자동 폴백해 정상 결과 반환 — 4가지 전부 확인. **주의**: 실기기 재검증 필수 — 특히 (a) 이 PC에 영어 OCR 언어팩이 실제로 설치돼 있는지(Windows 설정 > 시간 및 언어 > 언어 > 선택적 기능에서 확인 가능), (b) "en"으로 바꿨을 때 실제 인식률이 체감상 개선되는지 다음 실행 로그의 `URL_ID_추출_실패`/`캐시_재구성` 비율로 확인 필요.
+
+90. **[✅ 2026-07-08, 사용자가 이슈 87 적용 후 실측 로그로 재지적 — "이미 맨 아래인데 100초를 더 기다린다, 완료 감지가 가능할 것 같은데 왜 못하나"] 이슈 84/87의 근본 설계 결함 발견 — "직전 라운드가 성공하면 다음 라운드는 다시 전체 탐색"이 매번 반복됨** — 실측 로그로 정확히 확인: 마지막 신규 URL이 나온 시점(+259.688s) 이후 완료 확정까지(+354.703s) 약 95초가 걸렸는데, 그중 77.2초가 훑기 3회차의 "4개 비율 전체 탐색"이었다. 원인: 이슈 84/87의 "직전 라운드가 4개 비율을 전부 허탕쳤을 때만 다음 라운드를 빠른 경로로"라는 조건은 **직전 라운드가 성공하면 그 즉시 리셋**돼, 콘텐츠가 몇 회차에 걸쳐 조금씩 계속 나오는 동안은 정지 시점마다(이 경우 훑기 3회차) 매번 77~100초짜리 전체 탐색을 새로 치르고 있었다 — "이미 검증된 자리를 재확인할 때만 완화"라는 원래 의도가 "직전 라운드 성공 여부"라는 잘못된 조건에 묶여 실제로는 세션 내내 반복 발동하고 있었던 것. **수정**: `harvest_batch_with_scroll()`을 재설계 — (1) 매 라운드 **항상** `last_good_fraction`부터 빠르게(미확인 1회) 먼저 확인하고, (2) 그게 실패했을 때만, **그리고 세션 전체에서 4개 비율 전체 탐색을 아직 한 번도 안 해봤을 때만**(`full_search_done`, 라운드별이 아니라 세션당 1회로 승격) 나머지 비율을 안전하게 확인한다. 즉 "스크롤 지점이 어긋난 경우를 걸러내는 안전장치"(이슈 41)는 세션에 딱 한 번만 지불하고, 그 뒤로는 정지가 몇 번을 반복되든 전부 빠른 경로(~12초)로 처리 — 콘텐츠가 재개됐다가 다시 멈추는 경우(이 로그의 실제 패턴)에도 반복해서 전체 탐색을 치르지 않는다. 중복되던 스크롤+확인 로직은 `try_fraction()` 내부 헬퍼로 추출해 정리. 오프라인 상태 전이 시뮬레이션으로 검증: 라운드1(첫 전체탐색, 즉시 성공) → 라운드2(빠른 경로 성공) → 라운드3(빠른 경로 실패 → 아직 전체탐색 안 해봤으므로 1회 실행 → 전부 실패 → `full_search_done=True`) → 라운드4·5(빠른 경로만, 전체탐색 생략) → 라운드6(콘텐츠 재개 시에도 빠른 경로로 즉시 포착) 전부 의도대로 동작 확인. **주의**: 실기기 재검증 필요 — 세션 내 첫 정지(이 로그의 3회차 격)는 여전히 안전장치 때문에 시간이 걸리지만(~50~60초대로 추정, 완전히 없앨 순 없음), 그 이후 반복되는 정지는 전부 빠른 경로로 크게 줄어드는지 확인 필요.
+
+89. **[✅ 2026-07-08, 사용자 제안 3건] "OCR 오인식을 미리 정의해두면 인식률이 오른다" + "닉네임 인식은 완전히 의미 없으니 삭제" + "주소 추출은 한글 없이 영문/숫자만 인정하면 더 정확해지지 않을까"** — 로그로 실제 근거를 확인하며 세 가지를 처리함.
+
+    (1) **OCR 오인식 사전 정의**: "naver.com"이 `na`.『e貳이TI`, `nave貳이TI`, `na`.ge貳이TI` 등으로 깨지는 패턴이 여러 로그에서 반복 확인됨 — 전부 "na"로 시작해 "貳이TI"로 끝나는 공통 구조. `chat_harvest.py`에 `_OCR_MISREAD_PATTERNS`(확장 가능한 목록) + `_normalize_ocr_misreads()` 추가, `_extract_url_blog_id`가 매칭 전에 이 정규화를 거치도록 배선 — 이전엔 "URL_ID_추출_실패"로 끝나 무조건 클릭하던 행 일부가 이제 캐시 조회를 시도할 수 있게 됨(직접 재현 확인: `na`.『e貳이TI/khk4647036/...` → `khk4647036` 정상 추출). **부수 발견**: 같은 원인 계열로, 지난 이슈 88(clip 형식 URL)에서 추가한 `(?:clip/)?` 리터럴 매칭이 l/I 혼동으로 "cIip"(대문자 I)로 찍히는 실제 사례를 놓치고 있던 것도 함께 발견 — `_URL_BLOG_ID_RE`와 `_extract_trailing_post_id`의 clip 판별을 `c[lI]ip`(대소문자 무관)로 관대하게 바꿔 같이 수정.
+
+    (2) **닉네임 인식 완전 삭제**: 사용자 지적 — "주소 앞의 닉네임은 본인의 닉네임이 아니라 앞글의 작성자 닉네임이라서 의미가 전혀 없어." 코드 확인 결과 정확히 그 구조였음: `find_url_rows_with_nickname`(`platform/win/ocr.py`)가 URL 행 **바로 위쪽**의 짧은 텍스트를 "작성자 닉네임"으로 역추정했는데, 실제 댓글 레이아웃상 그 자리는 대개 다른 사람이 쓴 **앞 댓글의 마지막 줄**이라 이 URL 작성자와 무관한 값이었음. 캐시 매칭에는 애초에 안 쓰였고(이전 이슈에서 이미 배제됨) 중복 제거 키(`row_key`)와 디버그 로그에만 남아있어 오히려 혼동만 유발. **수정**: 함수에서 닉네임 역추정 로직(`nickname_lookback`, `_DATE_LINE_RE` 등) 전체 삭제 + `find_url_rows`로 개명(더 이상 닉네임을 반환하지 않으므로), `chat_harvest.py`의 `row_key`를 `text` 단독으로 단순화, 모든 로그 라인에서 `nickname=...` 표시 제거.
+
+    (3) **주소 추출을 한글 없이 영문/숫자만 인정하면 더 정확해지지 않을지 검토**: 직접 확인한 결과, blog_id 캡처 그룹(`[A-Za-z0-9_.\-]+`)은 애초에 영문/숫자/일부 특수문자만 허용하는 문자 클래스라 한글이 섞여도 그 앞에서 매칭이 멈추고, `naver.com/` 마커 탐색도 `re.search`라 앞뒤에 어떤 한글 접두사(예: "또로그93https://...")가 붙어도 영향받지 않음을 재현 확인(`또로그93https://m.bloq.naver.com/oommhh0810/clip/15160596` → `blog_id='oommhh0810'` 정상). 즉 현재 구조에서 "URL 도메인/아이디 자체 안"에 한글이 끼어드는 (1)번 같은 구체적 오인식만 문제였고, 그 외 앞뒤에 붙는 한글 텍스트(원래 이 URL과 무관한 닉네임/댓글 잔재)는 이미 자연스럽게 무시되고 있어 광범위한 "한글 전면 차단" 필터를 추가로 얹어도 추가 이득이 확인되지 않음 — 대신 이미 문자 클래스로 사실상 구현돼 있던 부분이라 별도 코드 변경은 하지 않음(과잉 엔지니어링 방지). 다만 winocr 자체를 영문 전용(`lang="en"`)으로 이중 호출하는 방안은 OCR 1회당 ~5초(이슈 83/84/87에서 실측)가 이미 걸리는 상황에서 호출 횟수를 2배로 늘리는 트레이드오프가 있어 적용하지 않음 — 필요하면 별도로 논의.
+
+    세 가지 모두 `py_compile` 통과 + 실제 로그의 정확한 오인식 문자열로 직접 재현해 정상 동작 확인. **주의**: 실기기 재검증 필요.
+
+86. **[✅ 2026-07-08, 사용자 요청] `--room`으로 방을 지정해도 그 방에 등록된 title_patterns(투표 카드)가 여러 개면 전부 순서대로 처리됨 — 카드 하나만 지정할 방법이 없었음** — 예: "네이버클립, 블로그, 티스토리 공감&댓글&체류" 방은 패턴이 3개("참여 1*/2*/3* 공감+2분")라 `--room`만 줘도 3개를 순서대로 다 준비시킴. 특정 카드 하나만 테스트/재추출하고 싶을 때 대안이 없었음. **추가**: `extract_votes.py`에 `-p`/`--pattern` 옵션 추가 — `--room`과 함께 써야 하며, 그 방의 `title_patterns`에 있는 문구와 정확히 일치해야 함(불일치 시 등록된 패턴 목록을 보여주고 종료). 일치하면 `dataclasses.replace`로 원본 레지스트리를 건드리지 않고 그 방의 `title_patterns`/`end_times`/`count`를 해당 패턴 1개로 좁힌 복사본을 만들어 처리 — `end_times`는 원래 패턴과 같은 인덱스 위치의 값을 그대로 유지해 종료시간별 병합 로직(이슈 69)도 그대로 적용됨. `--pattern`만 있고 `--room`이 없으면(방 전체에 적용할 대상이 모호해짐) 가이드 출력 전에 바로 에러로 안내. 오프라인 시뮬레이션으로 패턴 필터링·인덱스 매칭·원본 레지스트리 비변형·잘못된 패턴 에러 메시지 전부 확인, CLI 레벨로도 두 에러 케이스(방 없이 --pattern, 등록 안 된 패턴) 실제 종료 코드 1 확인.
+
+### ❌ 미해결 / 확인 필요
+
+14. **[재현됨, 조사 미완] 톡게시판을 닫은 직후 채팅창 HWND를 잃어버림** — `_refresh_chat_hwnd()`의 3단계 폴백이 모두 실패하는 사례. 재현 중 카카오톡 프로세스 자체 재시작도 함께 관측돼, 순수 로직 버그인지 프로세스 불안정성 때문인지 완전히 분리하지 못함. (12번 수정으로 발생 빈도는 줄었을 가능성 있으나 근본 원인 조사는 미완.)
+16. **"목록 맨 위 = 내일 투표" 가정이 항상 맞진 않음** — 실측으로 반례(맨 위가 오늘 날짜) 확인됨(이슈 4). `list_anchor_date`를 수동 지정하지 않는 한 여전히 이 가정에 의존 — 텍스트 매칭 좌표 우선 사용(이슈 4 수정)으로 영향은 크게 줄었지만, 텍스트를 전혀 못 읽는 극단적 상황에서는 여전히 유효한 리스크.
+17. **투표 행 높이 등간격 추정** — `_vote_row_geometry`가 첫 두 행 간격으로 외삽. 카드가 2줄이 되면 틀어짐. (인접 행 재시도로 부분 완화됨.)
+19. **방 찾기 매칭 정책 불일치** — `room_finder.py`(완전일치) vs `search.py`(부분일치).
+26. **rooms.json 중복 엔트리 의심** — "네이버클립..." 방의 5·6번째 엔트리가 이름+패턴까지 완전 동일. 의도적 중복인지 데이터 입력 실수인지 아직 사용자 확인 안 함.
+27. **텍스트 선택(드래그) 방식 미완/보류** — 마우스 드래그로 링크 텍스트를 선택해 클립보드로 가져오는 방식을 시도했으나(win32api/SendInput 드래그) 선택도 클립보드 캡처도 되지 않아 보류. 사용자가 "튜닝용, 나중에"로 명시적으로 후순위 지정.
 
 ---
 
@@ -306,25 +382,37 @@ Windows 경로는 단계별로 "확정(frozen)" 여부를 `win_steps_lock.json`�
 
 | 항목 | 여부 |
 |------|------|
-| DB/서버 API 직접 조회 | ❌ (과거 EDB 복호화 방식 코드는 삭제됨) |
+| DB/서버 API 직접 조회 | ❌ |
 | `title_patterns` 없을 때 여러 투표 추출 | ❌ (항상 최근 1개) |
 | 패턴에 안 맞는 투표 수집 | ❌ |
-| 런타임 중 플랫폼(mac/win) 전환 | ❌ (`get_ax_module()`이 프로세스 생애주기 동안 고정) |
+| 런타임 중 플랫폼(mac/win) 전환 | ❌ |
+| OCR로 URL을 최종 확정 (클릭/캐시로 확인 가능한 경우) | ❌ (최후의 수단으로만 사용, 6절) |
+| 사용자의 기존 브라우저 탭 재사용 | ❌ (항상 전용 브라우저 창을 새로 띄움) |
+| naver.me/shorts URL을 캐시로 재구성 | ❌ (항상 클릭, 6절) |
 
 ---
 
 ## 13. 실행
 
 ```bash
-# 현재 메인 경로 — 전체 방
+# 전체 방 (중단 후 재실행 시 이미 끝난 방은 자동 스킵)
 python extract_votes.py -o vote_urls.json
+
+# 전부 처음부터 다시
+python extract_votes.py -o vote_urls.json --restart
 
 # 한 방만
 python extract_votes.py --room "🌿블로그" -o vote_urls.json --dry-run
 
+# 반자동(수동 준비) 모드 — 방 열기~투표 상세~이전 댓글 전체 로드~맨 위
+# 스크롤까지는 직접 준비하고 Enter를 누르면 그때부터 URL만 자동 추출
+# (2026-07-07 추가, 11절 이슈 59 — 자동 경로 중간 실패로 방 전체가
+# 0건이 되는 문제의 대안)
+python extract_votes.py -o vote_urls.json --manual
+
 # Windows 단계별 검증
 python scripts/win_step_probe.py --step 3 --room "방이름" --click
-python scripts/win_step_confirm.py --step 3   # 검증 완료 후 lock 파일에 확정 기록
+python scripts/win_step_confirm.py --step 3
 ```
 
 ---
@@ -334,7 +422,45 @@ python scripts/win_step_confirm.py --step 3   # 검증 완료 후 lock 파일에
 | 날짜 | 내용 |
 |------|------|
 | 2026-07-04 | 초안: 방 목록 직접 읽기 + 투표 카드 1개 (Mac 기준) |
-| 2026-07-04 | 방별 count / title_patterns, 톡게시판 경로(`talkboard`) 적용 |
-| 2026-07-06 | **Windows 구현 반영**: 8단계 개발 프로토콜(`win_steps_lock.json`), 창 배치 규칙, 두 실행 경로(`extract_votes.py` vs `run.py`) 공존 명시, 알려진 이슈 목록 추가 |
-| 2026-07-06 | 구형 경로 `run.py`/`kakaotalk_rpa/vote_rpa.py` 삭제(README 업데이트). 실행 중인 카카오톡에 라이브로 재현: **톡게시판 패널 내용이 Windows UIA/Win32/클립보드 어떤 방법으로도 읽히지 않는 구조적 한계**를 확인(0번 이슈) — 이것이 3~8단계가 계속 미확정으로 남아있던 근본 원인으로 보임. 투표 탭 클릭 좌표(`x_fraction=0.625`)가 실제 UI(왼쪽에 좁게 모인 탭)와 맞지 않는 것도 스크린샷으로 확인. |
-| 2026-07-06 | **OCR 기반 화면 판독 도입**(`kakaotalk_rpa/platform/win/ocr.py`, `winocr`/`Pillow` 의존성 추가). `talkboard.py`의 `_panel_texts()`가 Win32/UIA로 내용을 못 읽을 때 OCR로 보충하도록 연결, 투표/공지 탭 클릭도 OCR 라벨 탐색 우선으로 변경. 라이브 검증으로 4단계(`screen='notice'` 판별) 최초 성공 확인. 5단계 진입 시 "채팅창 HWND 갱신 실패"(1번 이슈)를 재현했으나 같은 세션에서 카카오톡 프로세스 재시작도 관측되어 원인이 완전히 분리되지 않음 — 다음 조사 대상. |
+| 2026-07-04 | 방별 count / title_patterns, 톡게시판 경로 적용 |
+| 2026-07-06 | Windows 구현 반영, 8단계 개발 프로토콜, 창 배치 규칙 문서화 |
+| 2026-07-06 | `run.py`/`vote_rpa.py` 삭제. **톡게시판 내용이 Windows 접근성 API로 전혀 읽히지 않는 구조적 한계** 라이브 확인 |
+| 2026-07-06 | **OCR 도입**(`ocr.py`) — 4단계(`screen='notice'`) 최초 성공. 5단계 진입 시 "채팅창 HWND 갱신 실패" 재현(원인 미확정) |
+| 2026-07-06 | naver.me/shorts는 항상 클릭, PostView.naver 쿼리형 blogId 지원 방침 확정(사용자 지시) |
+| 2026-07-06 | 텍스트 드래그 선택 방식 시도 → 실패, 보류(클릭+캐시 방식으로 진행 결정) |
+| 2026-07-06 | **클릭+주소창 읽기(link_resolver.py) + 닉네임 캐시(blogger_cache.py) 하이브리드 URL 추출** 구현 및 실사용 검증 |
+| 2026-07-06 | 방 종료 시 안전한 톡게시판/채팅창 정리 로직 추가 (`_close_room_after_extraction`) |
+| 2026-07-06 | "통합검색" 오동작 2건 수정 (필터 목록 행 활성화, 검색창 닫기) |
+| 2026-07-06 | 이전 댓글 배치 스크롤 커버리지 로직 추가 (`harvest_batch_with_scroll`, 순번 기반 참고 지표) |
+| 2026-07-06 | 응답 언어 한국어로 통일, 방 목록 전체 재추출 재개형(resumable) 구조로 전환 (`extract_all_rooms_resumable`, `--restart`) |
+| 2026-07-06 | 카카오톡 재시작 시 스크립트 전체 사망 방지 (pid 재탐색·방 단위 에러 격리) — 실측 검증 완료 |
+| 2026-07-06 | 숫자 병합 버그 수정 (`_extract_trailing_post_id` 12자리 단어 단위 추출) |
+| 2026-07-06 | `공지목록_확인` 로그 삭제, **투표 카드 클릭이 텍스트로 찾은 실제 좌표를 무시하던 버그 수정**(`click_pos` 우선 클릭) |
+| 2026-07-06 | 11절 미해결 이슈 7건(15,18,20,21,22,23,24,25) 수정: 투표탭 검증 실패 시 error 반환, 부분성공 카운트(`votes_requested`/`votes_succeeded`) 추가, 이름검증 없는 폴백 제거, URL 끝 한글 조사 제거, `room_pause_sec` 기본값 통일, 댓글 1개 종료조건 수정, 죽은 코드 제거, `console.py`로 UTF-8 출력 통일 |
+| 2026-07-06 | 처음 실행 시 "PC 카카오톡 실행 + 채팅 목록 상태 + 열린 대화창 모두 닫기" 안내 메시지(`extract_votes.py`의 `print_startup_guide()`, Enter로 계속) 추가 |
+| 2026-07-06 | **사용자가 실제 실행 스크린샷으로 확인**: 투표 카드 클릭 검증이 로그상 목표 날짜(07/06) 일치로 나왔지만 실제 화면은 인접 행(07/05)이 열려 있던 문제 — 클릭 직후 캐시된 OCR 텍스트를 읽어 오탐 검증되던 것이 원인으로 추정, 클릭마다 캐시 무효화 + 연속 2회 일치 확정으로 수정(11절 이슈 28, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자가 실제 실행 로그+스크린샷으로 확인**: 공지 목록이 실제로 열려 있었는데도 "본문 미로딩"으로 오판해 해당 방을 건너뛴 문제 — 폴링 라운드/리페인트 횟수 확대 + "메뉴로 진입했고 투표 탭이 아니면 공지 탭으로 간주"하는 폴백 추가(11절 이슈 29, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자가 실제 실행 로그로 확인**: 투표 탭 클릭 직후 검증이 너무 빨리 포기해 로딩 중이던 화면을 "공지 탭에 머묾"으로 오판 — 1초 간격 최대 5초 인내 재확인 추가 + 네트워크 오류 알림 감지 시 '확인' 클릭 후 새로고침 로직 추가(11절 이슈 30, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자 관찰**: 자동화 자체의 "공지 탭 재클릭 후 복귀" 복구 동작이 화면을 공지↔투표로 계속 오가게 만드는 깜빡임의 원인이었음 — 클릭은 한 번만 하고 느긋하게 재확인하도록 단순화, STEP 4 리페인트/폴링도 느리게 조정(11절 이슈 31, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자가 네트워크 오류 팝업 스크린샷 제공**: 정확한 문구 확인, OCR 클릭 대신 Enter 키로 확인하도록 변경(11절 이슈 30 추가 수정) |
+| 2026-07-06 | **사용자가 재차 스크린샷 제공(마우스 포인터가 인식된 날짜보다 아래쪽에 위치)**: 투표 카드 클릭 좌표가 "목록이 균등한 행높이로 나열된다"는 가정으로 계산돼 실제 배너 등으로 어긋나면 인접 행을 클릭하던 근본 원인 확인 — OCR 텍스트만 쓰던 것을 OCR **단어 실측 좌표**(`ocr_words_hwnd`)로 교체, 더 이상 배치 가정을 하지 않음(11절 이슈 32, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자 지적**: 투표 상세 진입 후 「이전 댓글 보기」를 다 클릭하기 전에 화면에 보이는 링크부터 추출해버리던 문제 — 1단계(전체 로드)/2단계(맨 위부터 훑기)로 분리(11절 이슈 33). 스크롤이 한 배치만큼 정확히 안 넘어가 중복 클릭이 발생하던 문제 — URL 확정 전에 (닉네임, OCR원문) 기준으로 이미 처리한 줄 스킵(11절 이슈 34). 둘 다 실기기 재검증 필요 |
+| 2026-07-06 | **사용자 실측(톡게시판 진입~투표 상세 진입까지 2분 소요, 탭클릭 15초·카드클릭 40초·상세진입 47초)**: 여러 겹의 대기·재시도가 중첩된 문제 + "날짜 못 읽음"과 "확정된 오답"을 구분 못해 불필요한 뒤로가기 반복하던 문제를 함께 수정 — 대기 레이어 축소, 디바운스 제거(11절 이슈 35, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자가 캡처와 로그를 대조해 확인**: 이슈 32에서 OCR 단어 기반으로 바꾼 투표 목록 제목 재구성이 띄어쓰기 없이 이어붙여지고 있었음 — 단어 사이에 공백을 넣도록 수정(11절 이슈 36) |
+| 2026-07-06 | **사용자 로그로 확인**: 투표 카드 클릭 후보가 완전히 비어 "시도 없음"으로 실패하는 사례 — `_vote_row_geometry`가 패널을 순간적으로 작게 읽으면 0번째 행조차 빈 리스트를 반환할 수 있던 버그 수정, 진단 로그도 보강(11절 이슈 37) |
+| 2026-07-06 | **사용자 요청**: 로그에 시간·중간 동작이 안 남아 병목 분석이 어려웠던 문제 — `console.py`에 `trace()`/`elapsed_sec()` 공용 시간 로그 유틸 추가, `StepLog`에도 경과 시간 필드 추가, 주요 재시도·대기 지점마다 `trace()` 호출 추가(11절 이슈 38) |
+| 2026-07-06 | `blogger_cache.json` 형식 단순화(`nickname`/`blog_id`/`last_seen` 3필드, `domain` 고정값화) + 외부 DB(`naverblog_author` 테이블, CSV로 전달받음) 5,396건을 오늘 세션에서 실제 클릭 검증된 30건과 병합해 총 5,421건으로 확장(오늘 검증분이 겹칠 경우 우선) |
+| 2026-07-06 | **`trace()` 로그(이슈 38)로 정확히 측정**: OCR 검증 루프 1회가 설계 가정(수백 ms)과 달리 실제로는 1.3~1.5초씩 걸려, 반복 횟수만큼 곱해지며 심각하게 느려지고 있었음(방식 하나당 15초 가까이) — 모든 OCR 기반 재확인 루프의 반복 횟수를 대폭 축소(11절 이슈 39, 실기기 재검증 필요) |
+| 2026-07-06 | **사용자 보고(심각): 상세 화면 진입을 인식 못해 남은 후보를 목록 좌표로 계속 잘못 클릭하다 카카오톡 창이 전부 닫힘** — 상세 화면 판별에 최후 보루 분기 추가 + 후보 순회 전 매번 "아직 목록인지" 안전 확인하는 가드 추가, 목표가 아닌 상세 화면 감지 시 후보 순회 자체를 중단하도록 수정(11절 이슈 40, 실기기 재검증 필수) |
+| 2026-07-06 | **사용자 관찰**: "이전 댓글 보기" 버튼 위치가 매번 위/아래로 튀는 것처럼 보임 — OCR 퍼지 매칭 기준을 엄격하게 조정 + 좌표 변화량 추적 로그 추가(11절 이슈 41). **동일 로그에서 확인**: 이슈 39의 재확인 3회가 이번 실행(OCR이 빨랐음)에서는 오히려 18번 시도 전부 실패로 이어짐 — 5회로 절충 + "시도 없음"으로 잘못 남던 최종 메시지도 실제 시도 내역 반영하도록 수정(11절 이슈 42) |
+| 2026-07-06 | **전체 파이프라인 최초 완주 성공(URL 147개)** 이후 사용자 요청 마무리 4건 — 전용 브라우저 창 위치를 화면 왼쪽 위 작은 영역으로 고정, 링크 클릭 후 탭을 바로 닫아 메모리 사용량 억제, 링크 클릭 후 포커스를 톡게시판 셸로 직접 유지(메인 창 검색란으로 안 튀게), 닉네임 캐시 키를 슬래시 첫 조각만 쓰도록 정규화 + 기존 캐시 재-키잉(11절 이슈 43, 실기기 재검증 필요) |
+| 2026-07-07 | **사용자 지적**: 재개 실행 시 어제 완료한 방을 오늘도 스킵하던 문제 — `_room_is_done`에 오늘 날짜 확인 추가(11절 이슈 44). **사용자 관찰**: 상세 화면에 실제 진입했는데도 "미확인"으로 실패 반복 — 상세 화면 판별을 공백 무관 매칭 + 단어조합 폴백으로 강화, "이전 댓글 보기" 버튼 클릭 좌표도 단어 자체 중심으로 보정(11절 이슈 45). **사용자 가설**: 더블클릭이 필요한 UI인데 단일클릭이 먼저 실행돼 더블클릭 판정을 방해했을 수 있음 — title_dbl을 맨 먼저 시도하도록 순서 변경, 가설이라 다음 실행에서 검증 필요(11절 이슈 46) |
+| 2026-07-07 | **가설 검증됨**: title_dbl 우선 순서 변경 직후 실행에서 클릭 1번 만에 상세 진입 성공(11절 이슈 47). **사용자 지적**: 그 직후 "이전 댓글 보기"를 0회 클릭으로 완료 오판 — OCR이 "댓글"을 "덧글"로도 오인식하는 걸 확인, `COMMENT_WORD_VARIANTS` 상수로 알려진 오인식 변형을 전부 인정하도록 수정(11절 이슈 48, 실기기 재검증 필요) |
+| 2026-07-07 | **이번 세션 핵심 원인 발견 및 수정**: `talkboard_screen_state_win` 한 번 호출에서 OCR 관련 조회가 최대 4번 중복 실행돼 속도 저하 + "화면엔 상세 문구가 보이는데 screen 판정은 다름"이라는 자기모순을 유발하고 있었음 — texts를 한 번만 가져와 재사용하도록 리팩터링(11절 이슈 49). **사용자 요청**: "이전 댓글 보기" 로딩에 네트워크 지연 여유(대기 0.3→0.6초) + 순번1 도달 확인 후 완료 판정하도록 추가(11절 이슈 50). 둘 다 실기기 재검증 필요 — 특히 속도가 목표(1분 이내)에 근접했는지 확인 |
+| 2026-07-07 | **사용자가 이슈 49 수정 이후에도 재발처럼 보이는 로그 제공 → 재현해보니 실제 원인은 따로 있었음**: 상세 화면 자체는 이미 정확히 확인되고 있었고, 진짜 문제는 날짜(제목)가 스크롤로 화면 밖에 있어 못 읽는 상황을 "상세화면 미확인"으로 뭉뚱그려 표시하던 것 — 날짜 미확인 시 패널 위로 스크롤해 제목을 다시 보이게 하고, 로그도 "상세 확인/날짜만 미확인"을 구분하도록 수정(11절 이슈 51, 실기기 재검증 필요) |
+| 2026-07-07 | **사용자 실행 중 크래시 보고**: `vote_urls.json` 저장 중 OSError로 전체 스크립트가 죽어 완료된 방 결과·날짜별 파일이 전혀 안 남던 문제 — 원자적 쓰기 + 예외 처리로 전체 배치가 죽지 않게 수정(11절 이슈 52). **사용자 요청**: 닉네임 매칭 실패 시 매번 클릭하던 것을, URL에 보이는 blog_id를 OCR로 읽어 l/I/1·O/o/0 혼동을 감안해 이미 검증된 캐시와 대조하도록 개선 — 닉네임이 없어도 클릭을 피할 수 있게 됨(11절 이슈 53, 실기기 재검증 필요) |
+| 2026-07-07 | **사용자 지적**: "이전 댓글 보기"가 끝나면 이미 맨 위인데 2단계가 다시 스크롤하던 비효율 — 순번 1~3이 이미 보이면 스크롤 생략(11절 이슈 54). **사용자 요청**: 쿼리스트링·도메인 변형이 섞인 같은 글의 여러 URL을 표준 모바일 주소로 통일(`normalize_blog_url`, 11절 이슈 55), naver.me 리다이렉트의 최종 주소를 안정화 확인 후 캡처(11절 이슈 56). **사용자 요청(속도)**: 150개 URL에 13분 소요 — 위 개선들로 부분 대응, 완전 해결은 아니라 다음 로그로 재확인 필요(11절 이슈 57) |
+| 2026-07-07 | **사용자 보고**: 방을 진행할수록 카카오톡이 점점 불안정해지다 결국 프로세스가 죽음(기존 이슈 14와 동일 패턴) — 직전 속도개선 커밋을 재검토했으나 새 버그는 못 찾음. 근본 해결 대신 자동 복구 추가: pid 재탐색도 실패하면 `restart_kakaotalk()`로 카카오톡을 강제 종료 후 재실행해 이어서 진행(11절 이슈 58, 실기기 재검증 필요) |
+| 2026-07-07 | **실측 확인(데이터 정확성)**: 재개 로직이 날짜를 안 봐서 어제 완료한 방 2개를 오늘도 스킵 — `votes[].date`가 오늘과 일치해야 "완료"로 인정하도록 수정(11절 이슈 44). **사용자 관찰**: 「이전 댓글 보기」가 46→6까지만 클릭되고 한 번 더 필요했던 문제 — winocr의 줄 쪼갬 문제를 우회하는 새 매칭 함수(`find_prev_comment_button_pos`, "댓글"+"보기" 같은/인접 줄 판별) 추가 + 남은 개수를 읽어 완료 판단을 더 신중하게(11절 이슈 45). 둘 다 실기기 재검증 필요 |
+| 2026-07-07 | **사용자 지적(심각) — 방 5개 전부 실패**: 톡게시판 접근 실패 시 정리(close) 없이 바로 return해 다음 방들이 연쇄적으로 무너지는 근본 원인 확인·수정(11절 이슈 46). 방 검색이 쉼표 앞 짧은 접두어만 쓰던 것을 방 이름 전체로 변경(11절 이슈 47). 검은 화면 복구용 리페인트를 1회→2회로 늘림(11절 이슈 48). 전부 실기기 재검증 필요 |
+| 2026-07-07 | **로그+관찰 종합으로 이슈 40의 진짜 원인 규명**: 상세 화면이 열렸는데 정확 문구 매칭이 실패해 미감지 → 18회 stray 클릭이 "이전 댓글 보기"를 우연히 눌러 100→20 → 실패. 상세 감지를 공백·순서에 관대하게(`_texts_have_detail_signal`) 수정(11절 이슈 49). 「이전 댓글 보기」 클릭 좌표를 단어 앵커 중심으로 + "이전" 포함 행 우선(11절 이슈 50). 실기기 재검증 필요 |

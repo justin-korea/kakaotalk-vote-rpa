@@ -21,6 +21,8 @@ CLICKABLE_ROLES = _ax.CLICKABLE_ROLES
 SCROLL_ROLES = _ax.SCROLL_ROLES
 
 find_kakaotalk_pid = _ax.find_kakaotalk_pid
+# Windows 전용 — mac 백엔드엔 없으므로 안전하게 getattr(없으면 None)
+restart_kakaotalk = getattr(_ax, "restart_kakaotalk", None)
 activate_app = _ax.activate_app
 app_root = _ax.app_root
 _ax_get = _ax._ax_get
@@ -86,6 +88,7 @@ __all__ = [
     "CLICKABLE_ROLES",
     "SCROLL_ROLES",
     "find_kakaotalk_pid",
+    "restart_kakaotalk",
     "activate_app",
     "app_root",
     "_ax_get",
