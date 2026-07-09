@@ -14,6 +14,7 @@ OCR은 완벽하지 않다 (예: "댓글" → "닷글"로 오인식 사례 확�
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
@@ -36,6 +37,14 @@ except Exception:  # pragma: no cover - winocr 미설치 환경
 # (2026-07-08, URL 추출 lang="en" 전환을 준비하며 발견).
 _CACHE_TTL_SEC = 0.35
 _cache: dict[tuple[int, str], tuple[float, dict]] = {}
+
+# 특정 lang의 Windows OCR 언어팩이 이 컴퓨터에 없으면 winocr이 매번
+# AssertionError를 던진다(2026-07-09 실사용자 실측 — "en" 언어팩 미설치로
+# find_url_rows()의 lang="en" 요청이 매 프레임 조용히 실패해 "ko"로 폴백되고
+# 있었는데, 기존엔 broad except로 삼켜져서 로그에 전혀 안 남았음). 한 번
+# 확인된 lang은 기억해뒀다가 이후 아예 시도하지 않고 바로 빈 결과를
+# 돌려준다 — 매번 반복 실패하는 왕복을 줄이고, 최초 1회만 경고를 남긴다.
+_unsupported_langs: set[str] = set()
 
 # "댓글"의 흔한 OCR 오인식 변형(2026-07-06 "닷글", 2026-07-07 "덧글" 실측
 # 확인) — "이전 댓글 보기" 버튼을 못 찾는 사고가 반복돼(전체 로드가 0회
@@ -96,7 +105,7 @@ def _raw_ocr(hwnd: int, *, lang: str = "ko") -> dict:
         return cached[1]
 
     empty = {"lines": [], "rect": None, "scale": _OCR_SCALE}
-    if not _OCR_AVAILABLE:
+    if not _OCR_AVAILABLE or lang in _unsupported_langs:
         _cache[key] = (now, empty)
         return empty
 
@@ -107,6 +116,17 @@ def _raw_ocr(hwnd: int, *, lang: str = "ko") -> dict:
 
     try:
         result = winocr.recognize_pil_sync(img, lang=lang)
+    except AssertionError as exc:
+        # winocr이 이 lang의 OCR 언어팩 미설치를 이렇게 알린다 — 위 주석 참고.
+        if lang not in _unsupported_langs:
+            _unsupported_langs.add(lang)
+            print(
+                f"[경고] winocr: lang={lang!r} OCR 언어팩이 이 컴퓨터에 없습니다 — "
+                f"이후 이 lang은 건너뜁니다. 설치하려면 관리자 PowerShell에서: {exc}",
+                file=sys.stderr,
+            )
+        _cache[key] = (now, empty)
+        return empty
     except Exception:
         _cache[key] = (now, empty)
         return empty
@@ -416,7 +436,12 @@ def find_url_rows(
     개별 OCR 단어 목록(게시글 번호처럼 정확도가 중요한 값은 이 목록에서
     "온전히 숫자로만 된 단어"를 찾아 추출할 것 — 2026-07-06 실측: 이어붙인
     문자열에서 숫자만 뽑으면 blogId 속 숫자와 실제 게시글 번호가 합쳐지는
-    사례 확인), "pos": 클릭용 대략 좌표}
+    사례 확인), "pos": 클릭용 대략 좌표, "prefix_words": URL 앞에 오는
+    필드(작성자가 직접 적은 댓글 순번 등) 후보 단어 목록 — 같은 줄에서 URL
+    시작 단어 앞의 단어들이 있으면 그걸 쓰고, 없으면(순번이 줄바꿈으로 URL
+    윗줄에 단독으로 있는 경우) 바로 윗줄이 URL 행이 아닐 때 그 줄의 단어를
+    대신 쓴다(2026-07-09 사용자 제보 — 댓글 순번이 URL과 같은 줄에 있을
+    때도, 줄바꿈으로 윗줄에 있을 때도 있음).
     """
     words = ocr_words_hwnd(hwnd, lang=lang)
     if not words and lang != "ko":
@@ -437,12 +462,16 @@ def find_url_rows(
     rows.sort(key=lambda row: row[0].y)
 
     markers = ("http", "naver", ".com", ".kr", "blog", "bloq", "bl0g")
+
+    def _is_url_row(row: List[OcrWord]) -> bool:
+        concat = "".join(w.text for w in row).lower()
+        return any(m in concat for m in markers)
+
     results: List[dict] = []
-    for row in rows:
-        concat = "".join(w.text for w in row)
-        low = concat.lower()
-        if not any(m in low for m in markers):
+    for i, row in enumerate(rows):
+        if not _is_url_row(row):
             continue
+        concat = "".join(w.text for w in row)
 
         xs = [w.x for w in row]
         xe = [w.x + w.width for w in row]
@@ -450,11 +479,20 @@ def find_url_rows(
         ye = [w.y + w.height for w in row]
         pos = ((min(xs) + max(xe)) / 2.0, (min(ys) + max(ye)) / 2.0)
 
+        url_start = next(
+            (j for j, w in enumerate(row) if any(m in w.text.lower() for m in markers)),
+            0,
+        )
+        prefix_words = [w.text for w in row[:url_start]]
+        if not prefix_words and i > 0 and not _is_url_row(rows[i - 1]):
+            prefix_words = [w.text for w in rows[i - 1]]
+
         results.append(
             {
                 "text": concat,
                 "words": [w.text for w in row],
                 "pos": pos,
+                "prefix_words": prefix_words,
             }
         )
     return results

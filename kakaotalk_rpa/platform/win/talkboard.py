@@ -891,14 +891,18 @@ def ensure_talkboard_vote_tab_win(
     # chat_hwnd가 있으면 그 창을 바로 포커스한다. activate_app(pid)는 항상
     # "카카오톡" 메인 창을 우선 포커스하므로, 특정 방의 톡게시판을 다루는
     # 중에 이걸 먼저 부르면 화면이 메인 창으로 튀었다가 다시 돌아오는
-    # 불필요한 포커스 이동이 생긴다(2026-07-06 사용자 관찰로 확인).
+    # 불필요한 포커스 이동이 생긴다(2026-07-06 사용자 관찰로 확인). 이미
+    # chat_hwnd를 아는 상태에서 그 포커스 시도만 실패했을 때는(2026-07-09
+    # 사용자 관찰 — 이 activate_app 폴백이 계속 메인 창으로 튀는 원인 중
+    # 하나였음) 더 이상 activate_app로 넘어가지 않는다 — chat_hwnd 자체를
+    # 아예 모를 때만(최초 진입 등, 폴백할 다른 정보가 없음) activate_app을 쓴다.
     if chat_hwnd:
         try:
             from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
 
             ensure_chat_window_focused(pid, chat_hwnd, reposition=False)
         except Exception:
-            activate_app(pid)
+            pass
     else:
         activate_app(pid)
 
@@ -1141,14 +1145,17 @@ def click_talkboard_vote_title_win(
 
     # 특정 채팅창(chat_hwnd)이 있으면 그 창을 바로 포커스한다. activate_app(pid)를
     # 먼저 부르면 항상 "카카오톡" 메인 창으로 포커스가 튀었다가 다시 돌아오는
-    # 불필요한 화면 전환이 생긴다(2026-07-06 사용자 관찰로 확인).
+    # 불필요한 화면 전환이 생긴다(2026-07-06 사용자 관찰로 확인). chat_hwnd를
+    # 이미 아는 상태에서 포커스 시도만 실패하면(2026-07-09 사용자 관찰 — 이
+    # activate_app 폴백이 톡게시판 작업 중 메인 창으로 튀는 원인 중
+    # 하나였음) 더 이상 activate_app로 넘어가지 않는다.
     if _session_chat_hwnd:
         try:
             from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
 
             ensure_chat_window_focused(pid, _session_chat_hwnd, reposition=False)
         except Exception:
-            activate_app(pid)
+            pass
     else:
         activate_app(pid)
 

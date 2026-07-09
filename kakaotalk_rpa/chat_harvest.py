@@ -2421,14 +2421,21 @@ def close_vote_detail_to_list(pid: int, *, max_esc: int = 3) -> bool:
     """투표 상세 → 목록 복귀 (톡게시판 유지). Esc 반복."""
     # activate_app(pid)는 항상 "카카오톡" 메인 창을 우선 포커스해 불필요하게
     # 화면이 튀게 만든다(2026-07-06 사용자 관찰로 확인) — 현재 방 채팅창이
-    # 있으면 그 창만 포커스한다.
+    # 있으면 그 창만 포커스한다. 이미 아는 채팅창이 있는데 그 포커스 시도만
+    # 실패한 경우엔(2026-07-09 사용자 관찰 — 이 폴백이 톡게시판 작업 중
+    # 메인 창으로 포커스가 튀는 원인 중 하나였고, 그 상태에서 이어지는 Esc가
+    # 메인 창(예: 검색창)에 떨어져 오동작·크래시로 이어질 수 있음) 더 이상
+    # activate_app로 폴백하지 않고 그냥 Esc를 시도한다(기존 포커스가 이미
+    # 톡게시판이면 정상 동작, 아니면 아래 `_vote_detail_open` 재확인으로
+    # 호출부가 감지함) — 채팅창 자체를 아예 모를 때만(폴백할 다른 정보가
+    # 없음) activate_app을 쓴다.
     if _session_chat_hwnd:
         try:
             from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
 
             ensure_chat_window_focused(pid, _session_chat_hwnd, reposition=False)
         except Exception:
-            activate_app(pid)
+            pass
     else:
         activate_app(pid)
     for _ in range(max_esc):
@@ -2490,6 +2497,15 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
 
     포커스 스틸링이나 키 입력 없이 WM_CLOSE만 사용 — 가장 안전한 방식이다
     (실제로 창의 X 버튼을 누르는 것과 동일).
+
+    닫기 전에 실제 포커스된 창이 뭔지 로그로 남기고(2026-07-09 사용자 요청
+    — "닫기 전에 포커스된 창이 어떤 창인지 확인하고 닫으면 좋을 듯"), 닫으려는
+    hwnd가 혹시라도 "카카오톡" 메인 창 자신으로 잘못 판별됐으면 닫지 않고
+    건너뛴다 — WM_CLOSE는 포커스와 무관하게 지정한 hwnd에만 가므로 이 함수
+    자체가 엉뚱한 창을 닫을 위험은 낮지만, `find_talkboard_panel`이
+    `_session_chat_hwnd`가 없을 때 현재 포커스(GetForegroundWindow)를 힌트로
+    쓰는 폴백이 있어(예: 메인 창에 포커스가 가 있는 상태로 호출되면) 최후의
+    안전장치로 둔다.
     """
     from kakaotalk_rpa.platform.loader import current_platform
 
@@ -2499,10 +2515,26 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
     import win32con
     import win32gui
 
+    from kakaotalk_rpa.console import trace
     from kakaotalk_rpa.platform.win.talkboard import (
         _top_level_eva_hwnd,
         find_talkboard_panel,
     )
+
+    def _is_main_window(hwnd: Optional[int]) -> bool:
+        if not hwnd:
+            return False
+        try:
+            return win32gui.GetWindowText(hwnd).strip() == "카카오톡"
+        except Exception:
+            return False
+
+    try:
+        fg = win32gui.GetForegroundWindow()
+        fg_text = win32gui.GetWindowText(fg) if fg else ""
+    except Exception:
+        fg, fg_text = None, ""
+    trace(f"방_정리 시작 — 현재 포커스된 창='{fg_text}'(hwnd={fg})")
 
     resolved_chat = _session_chat_hwnd
     talkboard_closed = False
@@ -2513,17 +2545,23 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
         if panel and hasattr(panel, "hwnd"):
             shell = _top_level_eva_hwnd(panel.hwnd)
             if shell and win32gui.IsWindow(shell):
-                win32gui.PostMessage(shell, win32con.WM_CLOSE, 0, 0)
-                time.sleep(0.3)
-                talkboard_closed = True
+                if _is_main_window(shell):
+                    trace("방_정리 — 톡게시판으로 판별된 hwnd가 메인 창이라 닫지 않고 건너뜀")
+                else:
+                    win32gui.PostMessage(shell, win32con.WM_CLOSE, 0, 0)
+                    time.sleep(0.3)
+                    talkboard_closed = True
     except Exception:
         pass
 
     try:
         if resolved_chat and win32gui.IsWindow(resolved_chat):
-            win32gui.PostMessage(resolved_chat, win32con.WM_CLOSE, 0, 0)
-            time.sleep(0.3)
-            chat_closed = True
+            if _is_main_window(resolved_chat):
+                trace("방_정리 — 채팅창으로 판별된 hwnd가 메인 창이라 닫지 않고 건너뜀")
+            else:
+                win32gui.PostMessage(resolved_chat, win32con.WM_CLOSE, 0, 0)
+                time.sleep(0.3)
+                chat_closed = True
     except Exception:
         pass
 
@@ -2854,6 +2892,28 @@ def _extract_url_blog_id(text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# 방마다 댓글 작성 규칙이 다르지만("{url순번} {url}", "{url순번} {본인글
+# 순번} {url}", "{앞순번의 닉네임} {url순번} {url}" 등, 2026-07-09 사용자
+# 제공), 저장하려는 "url순번"은 어느 방식이든 URL 앞에 오는 필드 중 항상
+# **가장 먼저 나오는 순수 숫자**다 — 닉네임은 숫자가 아니라 자연히
+# 건너뛰고, "본인글 순번"(1~3)은 항상 url순번 *뒤*에 오므로 먼저 나오는
+# 숫자를 집으면 항상 url순번과 일치한다. "104-1"처럼 순번과 본인글 순번을
+# "-"로 붙여 쓴 경우(공백 대신)도 대비해 뒤에 오는 "-숫자"는 선택적으로
+# 허용하고 앞부분만 취한다.
+_URL_SEQ_TOKEN_RE = re.compile(r"^(\d{1,4})(?:-\d{1,2})?$")
+
+
+def _extract_url_seq(prefix_words: Sequence[str]) -> Optional[int]:
+    """URL 앞쪽 필드(같은 줄의 앞 토큰 + 필요시 윗줄)에서 url순번을 찾는다."""
+    for raw in prefix_words:
+        m = _URL_SEQ_TOKEN_RE.match(raw.strip())
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= 9999:
+                return n
+    return None
+
+
 # naver.me(단축 URL)·m.naver.com/shorts(숏폼)는 뒤에 붙는 값이 "글쓴이 고유 ID"가
 # 아니라 콘텐츠마다 무작위인 코드/mediaId라서 (닉네임→blogId) 캐시로 재구성할
 # 수 없다 — 항상 실제로 클릭해서 확인한다(2026-07-06, 사용자 요청).
@@ -2883,6 +2943,7 @@ def load_comments_and_harvest_urls_via_click(
     scroll_steps_per_batch: int = 8,
     scroll_pause_sec: float = 0.2,
     skip_prep: bool = False,
+    resume_from_seq: Optional[int] = None,
 ) -> dict:
     """
     댓글 URL을 하이브리드 방식으로 수집한다 (2026-07-06, 사용자 요청).
@@ -2939,6 +3000,17 @@ def load_comments_and_harvest_urls_via_click(
     있어 같은 댓글 줄이 다시 화면에 보일 수 있다 — 이미 처리한 (닉네임, OCR
     원문) 조합은 `processed_rows`에 기억해 두 번째부터는 재클릭하지 않는다
     (사용자 지적, 2026-07-06).
+
+    resume_from_seq를 주면(2026-07-09 사용자 요청) — 이미 저장해둔 URL의
+    최대 url순번+1을 넘겨받아, 화면에 보이는 행의 url순번(`_extract_url_seq`)이
+    그보다 작으면 클릭/캐시 조회 없이 즉시 건너뛴다. "이어서 추출" 시
+    사용자가 최근 댓글 근처로 스크롤해 Enter를 눌러도 정확히 그 지점에
+    맞추긴 어려운데, 이미 확보한 순번 구간이 화면에 섞여 있어도 그 구간은
+    비용 드는 처리(클릭/캐시조회) 없이 훑고 지나가고 새 구간(순번이 임계값
+    이상)부터만 실제로 추출한다 — 스크롤 자체는 기존 로직(coverage 기반
+    완료 판단) 그대로라 별도 상태 전환 없이 자연히 "몇 스텝은 스킵만 하다
+    새 구간부터 쌓이기 시작"하는 동작이 나온다. url순번을 못 읽은 행은
+    안전하게(놓치지 않도록) 그냥 처리한다.
     """
     from kakaotalk_rpa.blogger_cache import BloggerCache, normalize_blog_url
     from kakaotalk_rpa.platform.win.link_resolver import (
@@ -2953,9 +3025,32 @@ def load_comments_and_harvest_urls_via_click(
     )
 
     cache = BloggerCache()
-    activate_app(pid)
+    # activate_app(pid)는 항상 "카카오톡" 메인 창을 우선 포커스한다 — 이
+    # 함수는 이미 특정 방의 톡게시판(투표 상세)을 열어둔 상태에서 호출되는데,
+    # 여기서 무조건 activate_app을 부르면 작업 중이던 톡게시판에서 메인
+    # 창으로 포커스가 튀었다가 돌아오는 불필요한 전환이 매 투표마다
+    # 생긴다(2026-07-09 사용자 관찰 — "톡게시판 창에서 동작 중인데 갑자기
+    # 메인이 포커스되는 경우가 있다", 자동 모드에서 방마다 이 함수가 호출될
+    # 때마다 재현). 이미 아는 채팅창이 있으면 그 창만 포커스하고, 없을
+    # 때만(최초 진입 등) activate_app으로 폴백한다 — 같은 패턴을
+    # `close_vote_detail_to_list`/`ensure_talkboard_vote_tab_win` 등에서도 씀.
+    if _session_chat_hwnd:
+        try:
+            from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
+
+            ensure_chat_window_focused(pid, _session_chat_hwnd, reposition=False)
+        except Exception:
+            activate_app(pid)
+    else:
+        activate_app(pid)
     ordered: List[str] = []
     seen: set[str] = set()
+    # url.lower() → 작성자가 직접 적은 댓글 순번(url순번, 2026-07-09 사용자
+    # 요청) — OCR 오독 가능성이 있어 표시 번호로는 안 쓰고(이슈 96),
+    # (1) 검수용 로그(프로그램 번호와 비교) (2) resume_from_seq 스킵 판단에만
+    # 쓴다. 못 읽은 URL은 이 dict에 없다.
+    url_seqs: dict[str, int] = {}
+    skipped_before_resume = 0
     clicks = 0
     min_seq: Optional[int] = None
     miss = 0
@@ -2976,6 +3071,11 @@ def load_comments_and_harvest_urls_via_click(
     processed_rows: set[tuple[Optional[str], str]] = set()
 
     panel = _talkboard_panel(pid)
+
+    if resume_from_seq is not None:
+        from kakaotalk_rpa.console import trace
+
+        trace(f"이어서 추출: url순번 {resume_from_seq} 미만은 스킵")
 
     def ocr_seqs_in_view() -> List[int]:
         """현재 화면에 보이는 댓글 순번(OCR, 참고용) — 커버리지 확인에만 사용."""
@@ -3003,7 +3103,15 @@ def load_comments_and_harvest_urls_via_click(
         # 창으로 바로 포커스를 돌려준다 — 예전에는 채팅창 포커스만 시도하고
         # 실패(예외)하면 activate_app(pid)로 넘어갔는데, activate_app은 항상
         # "카카오톡" 메인 창을 먼저 포커스해 메인 창의 채팅 검색란이 투표
-        # 화면 일부를 가리는 문제가 있었다(2026-07-06 사용자 관찰).
+        # 화면 일부를 가리는 문제가 있었다(2026-07-06 사용자 관찰). 두
+        # 시도가 모두 실패해도(2026-07-09 사용자 관찰 — 이 activate_app
+        # 폴백이 톡게시판 작업 중 메인 창으로 포커스가 튀는 원인이었고, 방
+        # 정리 시점까지 그 상태가 이어지면서 엉뚱한 창을 닫는 사고로도
+        # 번졌다) 더 이상 activate_app로 폴백하지 않는다 — 포커스를 그대로
+        # 두면(화면 캡처 기반 OCR은 포커스가 없어도 동작) 다음 라운드에서
+        # 다시 시도할 기회가 있다.
+        from kakaotalk_rpa.console import trace
+
         try:
             from kakaotalk_rpa.platform.win.chat_window import _force_foreground
             from kakaotalk_rpa.platform.win.talkboard import find_talkboard_shell_hwnd
@@ -3027,14 +3135,15 @@ def load_comments_and_harvest_urls_via_click(
                 return
             except Exception:
                 pass
-        activate_app(pid)
+        trace("refocus_kakao 실패 — 메인 창으로 폴백하지 않고 포커스 유지")
 
     def harvest_links_in_view() -> int:
-        nonlocal cache_hits, clicked_new
+        nonlocal cache_hits, clicked_new, skipped_before_resume
         from kakaotalk_rpa.console import trace
 
         t0 = time.monotonic()
         added = 0
+        skipped_this_call = 0
         for root in _vote_harvest_roots(pid):
             hwnd = getattr(root, "hwnd", None)
             if not hwnd:
@@ -3044,11 +3153,25 @@ def load_comments_and_harvest_urls_via_click(
                 text = cand.get("text") or ""
                 words = cand.get("words") or []
                 pos = cand.get("pos")
+                prefix_words = cand.get("prefix_words") or []
 
                 row_key = text
                 if row_key in processed_rows:
                     continue
                 processed_rows.add(row_key)
+
+                row_url_seq = _extract_url_seq(prefix_words)
+                if (
+                    resume_from_seq is not None
+                    and row_url_seq is not None
+                    and row_url_seq < resume_from_seq
+                ):
+                    # 이미 확보해둔 순번 구간 — 클릭/캐시 조회 없이 건너뛴다
+                    # (2026-07-09 사용자 요청, "이어서 추출" 시 사용자가
+                    # 스크롤한 위치가 정확히 새 구간 시작점이 아니어도 됨).
+                    skipped_before_resume += 1
+                    skipped_this_call += 1
+                    continue
 
                 url: Optional[str] = None
                 force_click = _must_click_url_text(text)
@@ -3150,11 +3273,20 @@ def load_comments_and_harvest_urls_via_click(
                 seen.add(key)
                 ordered.append(url)
                 added += 1
+                if row_url_seq is not None:
+                    url_seqs[key] = row_url_seq
 
         all_seqs_seen.update(ocr_seqs_in_view())
         elapsed = time.monotonic() - t0
-        if elapsed > 0.5:
-            trace(f"harvest_links_in_view 완료 — {elapsed:.1f}s 소요, 신규 {added}개")
+        if elapsed > 0.5 or skipped_this_call:
+            trace(
+                f"harvest_links_in_view 완료 — {elapsed:.1f}s 소요, 신규 {added}개"
+                + (
+                    f", 이어서추출 스킵 {skipped_this_call}개(누적 {skipped_before_resume}개)"
+                    if skipped_this_call
+                    else ""
+                )
+            )
         return added
 
     # 자동 모드 창 크기 기준으로 튜닝된 스크롤 지점(패널 높이의 62%) —
@@ -3449,9 +3581,11 @@ def load_comments_and_harvest_urls_via_click(
         "prev_comment_clicks": clicks,
         "min_seq_seen": min_seq,
         "urls": ordered,
+        "url_seqs": url_seqs,
         "url_count": len(ordered),
         "cache_hits": cache_hits,
         "clicked_new": clicked_new,
+        "skipped_before_resume": skipped_before_resume,
         "seq_range": [min(all_seqs_seen), max(all_seqs_seen)] if all_seqs_seen else None,
         "seq_gaps": seq_gaps,
     }
@@ -3940,7 +4074,9 @@ def check_current_screen_vote_title(pid: int, title_patterns: list) -> tuple[boo
     return matched, joined[:200]
 
 
-def harvest_urls_from_current_screen(pid: int, room_name: str) -> dict:
+def harvest_urls_from_current_screen(
+    pid: int, room_name: str, *, resume_from_seq: Optional[int] = None
+) -> dict:
     """
     반자동 모드(2026-07-07 사용자 요청) — 방 열기~톡게시판 진입~투표 탭~투표
     카드 클릭~이전 댓글 전체 로드~맨 위 스크롤까지 이어지는 자동화 경로가
@@ -3952,10 +4088,17 @@ def harvest_urls_from_current_screen(pid: int, room_name: str) -> dict:
     자동 모드와 달리 방 정리(톡게시판/채팅창 닫기)도 하지 않는다 — 다음 방도
     사용자가 직접 준비하는 방식이라, 창을 계속 열어두거나 닫는 건 사용자의
     판단에 맡긴다.
+
+    resume_from_seq는 "이어서 추출"(이미 저장된 URL이 있는 방)에서만 넘어온다
+    — `load_comments_and_harvest_urls_via_click`에 그대로 전달해 이미 확보한
+    순번 구간을 스킵하게 한다(2026-07-09 사용자 요청).
     """
     log = StepLog()
-    load_info = load_comments_and_harvest_urls_via_click(pid, skip_prep=True)
+    load_info = load_comments_and_harvest_urls_via_click(
+        pid, skip_prep=True, resume_from_seq=resume_from_seq
+    )
     urls = list(load_info.get("urls") or [])
+    url_seqs = dict(load_info.get("url_seqs") or {})
     log.entries = list(load_info.get("steps") or [])
     log.add(
         "수동모드_URL_수집",
@@ -3974,6 +4117,7 @@ def harvest_urls_from_current_screen(pid: int, room_name: str) -> dict:
                 "vote_title": vote_title,
                 "url_count": len(urls),
                 "urls": urls,
+                "url_seqs": url_seqs,
                 "prev_comment_clicks": load_info.get("prev_comment_clicks", 0),
                 "min_seq_seen": load_info.get("min_seq_seen"),
             }
@@ -4081,6 +4225,7 @@ def extract_vote_urls_for_room(
                 "vote_title": vote_title,
                 "url_count": len(urls),
                 "urls": urls,
+                "url_seqs": dict(load_info.get("url_seqs") or {}),
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
             }
@@ -4201,6 +4346,7 @@ def extract_vote_urls_for_room(
                 "vote_title": vote_title,
                 "url_count": len(urls),
                 "urls": urls,
+                "url_seqs": dict(load_info.get("url_seqs") or {}),
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
             }

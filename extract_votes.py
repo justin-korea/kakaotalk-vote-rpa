@@ -72,6 +72,13 @@ def group_urls_by_date(
       목록까지 하루 총계 기준으로 걸러내면 실제로 그 방에 있던 URL인데도
       "이미 다른 방에서 나왔다"는 이유로 방 목록에서 빠져버리는 문제가
       있었다.
+    - `url_seqs`(카톡 댓글에 작성자가 직접 적은 순번, OCR로 읽음 —
+      chat_harvest._extract_url_seq)는 표시용 번호로 쓰지 않는다(2026-07-09
+      사용자 지적 — "번호가 부정확해, 인식 실패/오독인 경우도 있으니
+      프로그램이 매긴 실제 순번을 그대로 써라"). 대신 방별 `urls`에는
+      찾은 순서를 그대로 유지하고, `url_seqs`는 방 dict에만 실어 둬
+      `write_date_url_files`가 **로그로만** 일치 여부를 확인하는 데 쓴다
+      (JSON/txt에는 노출하지 않음).
     """
     by_date: Dict[str, dict] = {}
     today = today or date.today()
@@ -81,6 +88,9 @@ def group_urls_by_date(
             title = str(vote.get("vote_title") or "")
             day = vote_date_key(title, today=today)
             urls = [u for u in (vote.get("urls") or []) if u]
+            url_seqs = {
+                str(k).lower(): v for k, v in (vote.get("url_seqs") or {}).items()
+            }
             bucket = by_date.setdefault(
                 day,
                 {
@@ -106,6 +116,11 @@ def group_urls_by_date(
                         "vote_title": title,
                         "url_count": len(urls),
                         "urls": urls,
+                        "url_seqs": {
+                            u.lower(): url_seqs[u.lower()]
+                            for u in urls
+                            if url_seqs.get(u.lower()) is not None
+                        },
                     }
                 )
 
@@ -140,6 +155,13 @@ def write_date_url_files(
     대조하기 어려웠음). `id_nickname_map.json`에 있는 blog_id면 URL 뒤에
     닉네임도 함께 적는다. JSON 파일의 `urls`/`rooms`는 프로그램에서 계속
     쓰이므로 순수 URL 문자열 그대로 둔다.
+
+    번호는 항상 프로그램이 찾은 순서대로 매긴 번호(1부터)를 쓴다 — OCR로
+    읽은 카톡 댓글 순번(`url_seqs`)은 인식 자체가 안 되거나 오독(예:
+    "150"을 "15O"로)일 수 있어 표시용 번호로는 못 믿는다(2026-07-09
+    사용자 지적 — "번호가 부정확해, 인식 안 되거나 잘못된 경우 생성된
+    실제 순번을 써라"). 대신 OCR 순번과 프로그램 번호가 다르면(또는 아예
+    못 읽었으면) **로그에만** 알린다 — JSON/txt에는 노출하지 않는다.
     """
     id_map = IdNicknameMap()
     out_dir = output.with_suffix("") if output.suffix else output
@@ -149,6 +171,10 @@ def write_date_url_files(
         json_path = out_dir / f"{day}.json"
         txt_path = out_dir / f"{day}.txt"
         body = {k: v for k, v in payload.items() if not k.startswith("_")}
+        body["rooms"] = [
+            {k: v for k, v in room.items() if k != "url_seqs"}
+            for room in body.get("rooms") or []
+        ]
         json_path.write_text(
             json.dumps(body, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -156,11 +182,25 @@ def write_date_url_files(
         blocks = []
         for room in payload.get("rooms") or []:
             urls = room.get("urls") or []
+            url_seqs = room.get("url_seqs") or {}
             lines = [f"=== {room.get('name')} — {room.get('vote_title')} ==="]
+            mismatches: List[str] = []
+            unrecognized = 0
             for i, u in enumerate(urls, start=1):
                 nickname = _url_nickname(u, id_map)
                 suffix = f" {nickname}" if nickname else ""
                 lines.append(f"{i}. {u}{suffix}")
+                seq = url_seqs.get(u.lower())
+                if seq is None:
+                    unrecognized += 1
+                elif seq != i:
+                    mismatches.append(f"{i}번({u}) 화면 순번={seq}")
+            if mismatches or unrecognized:
+                print(
+                    f"[검수] {room.get('name')} — {room.get('vote_title')}: "
+                    f"순번 불일치 {len(mismatches)}건, 미인식 {unrecognized}건"
+                    f"{' — ' + '; '.join(mismatches) if mismatches else ''}"
+                )
             blocks.append("\n".join(lines))
         txt_path.write_text(
             "\n\n".join(blocks) + ("\n" if blocks else ""),

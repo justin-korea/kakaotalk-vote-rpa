@@ -452,23 +452,79 @@ def extract_all_rooms_manual(
             vote_title = f"{room.name} - {pattern}" if (multi and pattern) else f"{room.name} (수동)"
             end_time_str = end_times[idx - 1] if idx - 1 < len(end_times) else None
             prior_vote = prior_votes_by_title.get(vote_title)
-            prior_urls = list((prior_vote or {}).get("urls") or [])
 
-            # 종료시간이 설정돼 있고 이미 지났고, 그 시점까지 URL을 이미
-            # 확보했다면 "투표완료" — 다시 준비/추출을 시키지 않고 그냥
-            # 넘어간다(사용자 요청: "종료시간 이후에 추출을 완료하면 로그상에
-            # 투표완료 표시를 해주고 이 경우는 그냥 넘어가도 돼").
-            if end_time_str and _is_after_end_time(end_time_str) and prior_urls:
+            # 종료시간(HH:MM)은 "오늘" 기준으로만 비교해서 날짜를 안 본다
+            # (_is_after_end_time 참고) — 매일 새로 열리는 투표(예: 매일
+            # 14시 마감)에서, 어제 마감된 투표의 URL이 오늘 새로 열린
+            # "같은 제목"의 투표와 그대로 합쳐지는 사고가 실측 확인됨
+            # (2026-07-09 — 어제치 314개가 오늘 새 투표의 162개와 합쳐져
+            # 456개로 저장됨). vote_title에 날짜가 안 들어가는 수동 모드
+            # 특성상 저장된 vote_title만으로는 "어제 것"인지 구분이 안 되므로,
+            # build_payload가 저장해둔 "date" 필드로 오늘 것이 맞는지 먼저
+            # 확인하고, 다르면 이어서 추출하는 게 아니라 오늘 투표를 새로
+            # 시작하는 것으로 본다.
+            if prior_vote and prior_vote.get("date") not in (None, today):
+                print(
+                    f"[안내] 저장된 URL {len(prior_vote.get('urls') or [])}개는 "
+                    f"{prior_vote.get('date')}(다른 날짜) 투표 결과라 오늘({today}) "
+                    f"투표와 합치지 않고 새로 시작합니다."
+                )
+                prior_vote = None
+
+            prior_urls = list((prior_vote or {}).get("urls") or [])
+            prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
+
+            # "투표완료"는 지금 시각이 종료시간을 지났는지가 아니라, **마지막
+            # 추출이 끝난 시각**이 종료시간을 지났는지로 판단한다(2026-07-09
+            # 사용자 지적 — "추출을 시작하는 시간 기준으로 하면 안 되고,
+            # 마지막 추출 시간이 종료시간 이전이면 지금이 마감 이후라도
+            # 추출을 해야 한다"). 지금 시각만 보면, 예를 들어 13:50에 마지막
+            # 추출을 끝낸 뒤 14:00에 마감됐는데 그 사이(13:50~14:00)에 달린
+            # 댓글은 영영 못 잡고 그냥 "완료"로 스킵해버리는 사고가 난다 —
+            # 마지막 추출 자체가 마감 이후에 끝났을 때만 그 구간까지 이미
+            # 다 훑었다고 확신할 수 있다. `last_extracted_at`이 없으면(이
+            # 기능 이전 데이터, 또는 아직 한 번도 추출 안 됨) 안전하게
+            # "아직 마감 확인 안 됨"으로 보고 한 번 더 추출을 시킨다.
+            prior_last_extracted_at = (prior_vote or {}).get("last_extracted_at")
+            already_covered_deadline = False
+            if end_time_str and prior_last_extracted_at:
+                try:
+                    last_dt = datetime.fromisoformat(prior_last_extracted_at)
+                    already_covered_deadline = _is_after_end_time(end_time_str, now=last_dt)
+                except Exception:
+                    already_covered_deadline = False
+
+            if end_time_str and already_covered_deadline and prior_urls:
                 print(f"\n=== {room.name} ===")
                 label = f"{pattern} ({idx}/{len(patterns)})" if (multi and pattern) else (pattern or "")
                 print(
-                    f"[vote] {label} [투표완료 — 종료시간 {end_time_str} 경과, "
-                    f"URL {len(prior_urls)}개로 마감]"
+                    f"[vote] {label} [투표완료 — 마지막 추출({prior_last_extracted_at})이 "
+                    f"종료시간 {end_time_str} 이후에 끝나 URL {len(prior_urls)}개로 마감]"
                 )
                 merged_votes.append(dict(prior_vote))
                 total_url_count += len(prior_urls)
                 votes_succeeded += 1
                 continue
+
+            # "이어서 추출"할 때만 의미 있는 값 — 병합 자체가 없는(end_time_str
+            # 없는) 방에서는 new_urls가 prior_urls를 그대로 대체하므로(아래
+            # `combined = ... if end_time_str else new_urls`), 여기서 스킵한
+            # 구간이 사라져버리지 않도록 반드시 같은 조건에서만 계산한다
+            # (2026-07-09 사용자 요청 — 마지막 확보 순번부터 이어서 추출).
+            #
+            # url_seqs(OCR로 읽은 실제 댓글 순번)의 최댓값은 쓰지 않는다 —
+            # OCR 오독 한 건이 전체 스킵 기준을 망가뜨릴 수 있다(2026-07-09
+            # 사용자 실측: 실제 216번인데 "215"(이전 줄 순번)와 "2"(본인글
+            # 순번)가 붙어 "2152"로 오인식됨 — 이걸 기준으로 쓰면 이후 진짜
+            # 216·217...번까지 전부 "아직 216 미만"으로 착각해 영원히
+            # 스킵될 뻔했다). 대신 이미 확보한 URL **개수**(`len(prior_urls)`,
+            # 프로그램이 직접 센 값이라 OCR과 무관하게 항상 정확함)를 쓴다 —
+            # 방마다 댓글 1개당 URL 1개가 거의 1:1로 대응한다는 전제하에,
+            # "개수+1번째부터가 새 구간"이라는 근사치지만 OCR 오독으로 통째로
+            # 망가지는 것보다 훨씬 안전하다.
+            resume_from_seq = (
+                len(prior_urls) + 1 if (end_time_str and prior_urls) else None
+            )
 
             print(f"\n=== {room.name} ===")
             if pattern:
@@ -492,6 +548,12 @@ def extract_all_rooms_manual(
                     "Enter를 눌러주세요. 새로 달린 댓글만 이어서 추출하고 이미 확보한 "
                     "URL과 합칩니다."
                 )
+                if resume_from_seq is not None:
+                    print(
+                        f"[수동 준비] 화면에 댓글 순번 {resume_from_seq}번 미만이 "
+                        "보여도 괜찮습니다 — 그 구간은 자동으로 건너뛰고 "
+                        f"{resume_from_seq}번부터 실제로 추출합니다."
+                    )
             else:
                 print(
                     "[수동 준비] 이 방을 열고 → 톡게시판 → 투표 탭 → 해당 투표 상세로 "
@@ -521,7 +583,9 @@ def extract_all_rooms_manual(
                     input("그래도 계속하려면 Enter, 취소하려면 Ctrl+C...")
 
             try:
-                data = harvest_urls_from_current_screen(pid, room.name)
+                data = harvest_urls_from_current_screen(
+                    pid, room.name, resume_from_seq=resume_from_seq
+                )
             except Exception as exc:
                 print(f"[vote] 오류: {exc}")
                 data = {
@@ -539,6 +603,17 @@ def extract_all_rooms_manual(
                 added = len(combined) - len(prior_urls)
                 vote["urls"] = combined
                 vote["url_count"] = len(combined)
+                # url순번(카톡 댓글에 실제로 보이는 순번, 2026-07-09
+                # 사용자 요청)도 URL과 함께 이어붙인다 — 새로 읽은 값이
+                # 이전 값보다 우선한다(재추출 시 더 정확할 수 있음).
+                vote["url_seqs"] = {
+                    **prior_url_seqs,
+                    **dict(vote.get("url_seqs") or {}),
+                }
+                # 이번 추출이 "끝난" 시각을 기록해둔다 — 다음 실행에서 위
+                # "투표완료" 판단이 지금 시각이 아니라 이 시각 기준 마감
+                # 여부를 보게 하기 위함(2026-07-09 사용자 요청).
+                vote["last_extracted_at"] = datetime.now().isoformat()
                 print(f"[vote] ▸ {vote_title}")
                 if end_time_str:
                     print(
