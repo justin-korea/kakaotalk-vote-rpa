@@ -261,7 +261,18 @@ def _focus_chat_window(pid: int, chat_root: Any, room_name: str) -> None:
 
 
 def focus_main_chat_list(pid: int) -> None:
+    from kakaotalk_rpa.platform.loader import current_platform
+
     activate_app(pid)
+
+    # 검색창을 Esc로 닫는 방식(이슈 110)이 카카오톡 크래시의 직접 방아쇠로
+    # 확인됨(이슈 117/118) — 대신 Ctrl+F로 검색창에 포커스를 이동한 뒤
+    # Ctrl+H(한 글자 지우기)로 남은 검색어만 지운다(이슈 119).
+    if current_platform() == "win":
+        from kakaotalk_rpa.platform.win.win32_ui import clear_chat_list_search_text
+
+        clear_chat_list_search_text(pid)
+
     _ensure_chat_tab(app_root(pid))
     time.sleep(0.2)
 
@@ -3402,12 +3413,41 @@ def load_comments_and_harvest_urls_via_click(
             # 상태라는 뜻이라, 그 상태에서 바로 링크를 클릭/추출하면 안 된다
             # (사용자 지적, 2026-07-06). 이 단계에서는 클릭만 하고 훑지 않는다.
             trace("1단계 시작 — '이전 댓글 보기' 전체 로드")
+            # 투표 상세 진입 확인(_wait_vote_detail)은 텍스트 신호 하나만
+            # 보이면 곧바로 True를 반환하는데, 그 시점에 화면 전체(특히
+            # "이전 댓글 보기" 버튼 위치)가 다 자리잡았다는 보장은 없다 —
+            # PC 성능·네트워크 상황에 따라 버튼이 자리잡기 전에 캡처해서
+            # 실제와 다른 위치로 인식되는 사례가 실측 확인됨(2026-07-09
+            # 사용자 지적). 자동 모드(skip_prep=False)로 막 진입한
+            # 직후에만 짧게 대기 후 첫 캡처를 한다 — 수동 모드는 사용자가
+            # 이미 화면을 확인하고 Enter를 눌러 준비된 상태라 불필요.
+            time.sleep(0.5)
             last_click_pos: Optional[tuple[float, float]] = None
             last_known_count: Optional[int] = None
             phase1_min_seq: Optional[int] = None
             extra_verify_used = 0
             max_extra_verify = 3
-            for i in range(max_clicks):
+
+            # 이어서 추출할 때, 화면이 열리자마자(클릭 전에) 이미 보이는
+            # 댓글 순번이 확보해둔 구간까지 내려와 있으면 "이전 댓글 보기"를
+            # 단 한 번도 클릭할 필요가 없다 — 이전에는 이 확인이 클릭 *후*
+            # 에만 이뤄져서 매번 최소 1회는 무조건 클릭하고 있었다(2026-07-10
+            # 사용자 지적 — "이어서 하는 경우 굳이 클릭 안 해도 되는데
+            # 무조건 1번은 클릭하는 것 같다").
+            already_covers_resume_point = False
+            if resume_from_seq is not None:
+                initial_seqs = ocr_seqs_in_view()
+                if initial_seqs:
+                    phase1_min_seq = min(initial_seqs)
+                    if phase1_min_seq <= resume_from_seq:
+                        trace(
+                            f"이어서 추출 — 클릭 전부터 이미 최소 순번={phase1_min_seq}이 "
+                            f"확보한 구간(< {resume_from_seq})까지 보여 '이전 댓글 보기' "
+                            "클릭 생략"
+                        )
+                        already_covers_resume_point = True
+
+            for i in range(max_clicks) if not already_covers_resume_point else ():
                 if panel is None or i % 5 == 0:
                     panel = _talkboard_panel(pid)
                 root = panel
@@ -3497,6 +3537,24 @@ def load_comments_and_harvest_urls_via_click(
                     phase1_min_seq = (
                         cur_min if phase1_min_seq is None else min(phase1_min_seq, cur_min)
                     )
+                # 이어서 추출(resume_from_seq)할 때는 맨 처음 글(순번 1)까지
+                # 전부 불러올 필요가 없다 — 이미 확보해둔 구간까지만 불러오면
+                # 충분하다(2026-07-10 사용자 요청 — "이전 댓글 보기도 무조건
+                # 맨 위로 올라가는게 아니라 이어서 하는 번호까지만 클릭하게
+                # 해줘"). 방금 불러온 배치에 이미 우리가 아는 순번(또는 그보다
+                # 이전)이 보이면, 그 아래로는 전부 이미 저장돼 있으므로 더
+                # 클릭할 이유가 없다.
+                if (
+                    resume_from_seq is not None
+                    and phase1_min_seq is not None
+                    and phase1_min_seq <= resume_from_seq
+                ):
+                    trace(
+                        f"이어서 추출 — 최소 순번={phase1_min_seq}이 이미 확보한 구간"
+                        f"(< {resume_from_seq})까지 내려와 '이전 댓글 보기' 그만 누름"
+                        f"(클릭 {clicks}회)"
+                    )
+                    break
 
             # 2단계 — 전체 이력이 로드된 상태에서, 맨 위(가장 오래된 글)까지
             # 스크롤해 처음 글이 상단에 오게 만든 뒤(사용자 지시) 그 지점부터
@@ -4137,17 +4195,36 @@ def extract_vote_urls_for_room(
     vote_settings: Optional[VoteSettings] = None,
     chat_scroll_rounds: int = 18,
     vote_scroll_rounds: int = 20,
+    prior_room: Optional[dict] = None,
 ) -> dict:
     """
     방 열기 → 메뉴 → 톡게시판 → 투표 탭 → 투표 N개
     → 이전 댓글 전체 로드 → URL.
+
+    prior_room을 주면(2026-07-10 사용자 요청 — "자동모드에서도 투표완료가
+    아니면 이어서 하게 해줘") 이전에 저장된 이 방의 결과(RoomExtractResult.
+    to_dict() 형태)와 대조한다 — 종료시간이 설정된 패턴은 마지막 추출이
+    종료시간 이후에 끝났을 때만(수동 모드와 동일한 판단,
+    `vote_extractor`의 이슈 99 참고) "완료"로 보고 클릭 자체를 건너뛰어
+    저장된 결과를 그대로 재사용하고, 아직 안 끝났으면 다시 클릭해서
+    이전 URL에 이어붙인다. 예전엔 자동 모드가 "오늘 이미 데이터가 있으면
+    방 전체를 통째로 스킵"만 했었는데(`_room_is_done`), 이 때문에 종료시간
+    전에 다시 실행해도 그냥 다음 방으로 넘어가 버려 새 댓글을 놓치고
+    있었다.
     """
+    from datetime import date, datetime as _dt
+
+    from kakaotalk_rpa.vote_merge import _find_prior_vote, _is_after_end_time, _merge_urls
+
     del chat_scroll_rounds
     settings = vote_settings or VoteSettings()
     log = StepLog()
     votes_out: List[dict] = []
 
     patterns = settings.title_patterns
+    end_times = list(settings.end_times or [])
+    prior_votes = list((prior_room or {}).get("votes") or [])
+    today = date.today().isoformat()
     if patterns:
         log.add(
             "투표_설정",
@@ -4196,14 +4273,64 @@ def extract_vote_urls_for_room(
         primary = vd.get("primary_date") or ""
         pat = (patterns[0] if patterns else "공감&투표")
         vote_title = f"{primary} {pat}".strip() if primary else pat
+        end_time_str = end_times[0] if end_times else None
+
+        prior_vote = _find_prior_vote(prior_votes, pattern=pat, vote_title=vote_title)
+        if prior_vote and prior_vote.get("date") not in (None, today):
+            prior_vote = None
+        prior_urls = list((prior_vote or {}).get("urls") or [])
+        prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
+
+        already_covered_deadline = False
+        if end_time_str and prior_vote and prior_vote.get("last_extracted_at"):
+            try:
+                already_covered_deadline = _is_after_end_time(
+                    end_time_str, now=_dt.fromisoformat(prior_vote["last_extracted_at"])
+                )
+            except Exception:
+                already_covered_deadline = False
+
+        if end_time_str and already_covered_deadline and prior_urls:
+            log.add(
+                "투표[1/1]_투표완료",
+                True,
+                CHANNEL_LOGIC,
+                f"마지막 추출({prior_vote.get('last_extracted_at')})이 종료시간 "
+                f"{end_time_str} 이후라 재추출 생략, URL {len(prior_urls)}개 유지",
+            )
+            votes_out.append(dict(prior_vote))
+            total = len(prior_urls)
+            close_info = _close_room_after_extraction(pid, room_name)
+            log.add(
+                "방_정리",
+                close_info.get("closed", False),
+                CHANNEL_MOUSE,
+                f"톡게시판={close_info.get('talkboard_closed')} 채팅창={close_info.get('chat_closed')}",
+            )
+            return {
+                "status": "ok",
+                "method": "talkboard",
+                "scope": "window",
+                "window_title": title,
+                "votes": votes_out,
+                "url_count": total,
+                "votes_requested": 1,
+                "votes_succeeded": 1,
+                "steps": log.entries,
+                "error": None,
+                "vote_detail_ready": True,
+            }
+
         log.add(
             "투표_상세_단축",
             True,
             CHANNEL_LOGIC,
             f"지정 투표 상세 이미 열림 → 목록·클릭 생략 title={vote_title!r}",
         )
-        load_info = load_comments_and_harvest_urls_via_click(pid)
-        urls = list(load_info.get("urls") or [])
+        resume_from_seq = len(prior_urls) + 1 if (end_time_str and prior_urls) else None
+        load_info = load_comments_and_harvest_urls_via_click(pid, resume_from_seq=resume_from_seq)
+        new_urls = list(load_info.get("urls") or [])
+        urls = _merge_urls(prior_urls, new_urls) if end_time_str else new_urls
         log.add(
             "투표[1/1]_이전댓글_로드",
             True,
@@ -4223,11 +4350,13 @@ def extract_vote_urls_for_room(
         votes_out.append(
             {
                 "vote_title": vote_title,
+                "title_pattern": pat,
                 "url_count": len(urls),
                 "urls": urls,
-                "url_seqs": dict(load_info.get("url_seqs") or {}),
+                "url_seqs": {**prior_url_seqs, **dict(load_info.get("url_seqs") or {})},
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                "last_extracted_at": _dt.now().isoformat(),
             }
         )
         total = len(urls)
@@ -4283,6 +4412,37 @@ def extract_vote_urls_for_room(
 
     for idx, (title_element, vote_title) in enumerate(selected):
         prefix = f"투표[{idx + 1}/{len(selected)}]"
+        pattern = patterns[idx] if idx < len(patterns) else None
+        end_time_str = end_times[idx] if idx < len(end_times) else None
+
+        prior_vote = _find_prior_vote(prior_votes, pattern=pattern, vote_title=vote_title)
+        if prior_vote and prior_vote.get("date") not in (None, today):
+            prior_vote = None
+        prior_urls = list((prior_vote or {}).get("urls") or [])
+        prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
+
+        already_covered_deadline = False
+        if end_time_str and prior_vote and prior_vote.get("last_extracted_at"):
+            try:
+                already_covered_deadline = _is_after_end_time(
+                    end_time_str, now=_dt.fromisoformat(prior_vote["last_extracted_at"])
+                )
+            except Exception:
+                already_covered_deadline = False
+
+        if end_time_str and already_covered_deadline and prior_urls:
+            # 종료시간이 지났고, 그 이후에 이미 한 번 더 추출까지 끝냈다면
+            # 클릭 자체를 생략하고 저장된 결과를 그대로 쓴다(2026-07-10
+            # 사용자 요청 — "자동모드에서도 투표완료가 아니면 이어서 하게").
+            log.add(
+                f"{prefix}_투표완료",
+                True,
+                CHANNEL_LOGIC,
+                f"{vote_title[:50]!r} — 마지막 추출({prior_vote.get('last_extracted_at')})이 "
+                f"종료시간 {end_time_str} 이후라 재추출 생략, URL {len(prior_urls)}개 유지",
+            )
+            votes_out.append(dict(prior_vote))
+            continue
 
         if not _ensure_on_vote_list(pid, room_name, patterns, log, prefix):
             log.add(
@@ -4323,8 +4483,10 @@ def extract_vote_urls_for_room(
         if not click_info["ok"]:
             continue
 
-        load_info = load_comments_and_harvest_urls_via_click(pid)
-        urls = list(load_info.get("urls") or [])
+        resume_from_seq = len(prior_urls) + 1 if (end_time_str and prior_urls) else None
+        load_info = load_comments_and_harvest_urls_via_click(pid, resume_from_seq=resume_from_seq)
+        new_urls = list(load_info.get("urls") or [])
+        urls = _merge_urls(prior_urls, new_urls) if end_time_str else new_urls
         log.add(
             f"{prefix}_이전댓글_로드",
             True,
@@ -4339,16 +4501,19 @@ def extract_vote_urls_for_room(
             f"{prefix}_URL_수집",
             bool(urls),
             CHANNEL_AX_MOUSE,
-            f"{len(urls)}개 (링크 클릭 확인 + 캐시 하이브리드)",
+            f"{len(urls)}개 (링크 클릭 확인 + 캐시 하이브리드)"
+            + (f" (이전 {len(prior_urls)}개 + 신규 {len(urls) - len(prior_urls)}개)" if end_time_str else ""),
         )
         votes_out.append(
             {
                 "vote_title": vote_title,
+                "title_pattern": pattern,
                 "url_count": len(urls),
                 "urls": urls,
-                "url_seqs": dict(load_info.get("url_seqs") or {}),
+                "url_seqs": {**prior_url_seqs, **dict(load_info.get("url_seqs") or {})},
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                "last_extracted_at": _dt.now().isoformat(),
             }
         )
 

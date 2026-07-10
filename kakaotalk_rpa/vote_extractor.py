@@ -15,6 +15,7 @@ from kakaotalk_rpa.ax import find_kakaotalk_pid
 from kakaotalk_rpa.chat_harvest import extract_vote_urls_for_room, focus_main_chat_list
 from kakaotalk_rpa.platform import current_platform
 from kakaotalk_rpa.room_registry import RoomRecord, VoteSettings
+from kakaotalk_rpa.vote_merge import _find_prior_vote, _is_after_end_time, _merge_urls
 
 
 @dataclass
@@ -91,7 +92,9 @@ class RoomExtractResult:
         )
 
 
-def extract_room(room: RoomRecord, pid: int, config: VoteConfig) -> RoomExtractResult:
+def extract_room(
+    room: RoomRecord, pid: int, config: VoteConfig, *, prior: Optional[dict] = None
+) -> RoomExtractResult:
     print(f"\n=== {room.name} ===")
     settings = room.votes
     if settings.title_patterns:
@@ -109,6 +112,7 @@ def extract_room(room: RoomRecord, pid: int, config: VoteConfig) -> RoomExtractR
             vote_settings=settings,
             chat_scroll_rounds=config.chat_scroll_rounds,
             vote_scroll_rounds=config.vote_scroll_rounds,
+            prior_room=prior,
         )
     except Exception as exc:
         print(f"[vote] 오류: {exc}")
@@ -232,34 +236,42 @@ def _room_is_done(prior: Optional[dict], *, today: Optional[str] = None) -> bool
     return any(v.get("date") == today for v in votes)
 
 
-def _is_after_end_time(end_time: str, *, now: Optional[datetime] = None) -> bool:
+def _room_fully_covered_for_today(room: RoomRecord, prior: Optional[dict], *, today: str) -> bool:
     """
-    투표 카드별 종료시간("HH:MM", 오늘 날짜 기준)이 이미 지났는지 확인
-    (2026-07-07 사용자 요청 — 수동 모드 중간 추출용).
-
-    형식이 이상하면(파싱 실패) 과탐(아직 안 끝났다고 오판)보다 "아직
-    안 지남"으로 보수적으로 처리해 계속 추출을 시도하게 한다.
+    end_times가 있는 방을 채팅창을 열기 전에 "오늘 전부 이미 끝났는지" 판단
+    (2026-07-10 사용자 요청 — "완료 판단을 투표상세 화면까지 간 다음에 하지
+    말고, 대화창 자체를 열기 전에 판단하게 해줘"). 등록된 패턴마다
+    `_find_prior_vote`로 저장된 결과를 찾아, 그 결과의 마지막 추출이 해당
+    종료시간 이후였을 때만(`extract_vote_urls_for_room`의
+    already_covered_deadline과 동일 기준) "끝남"으로 인정한다 — 패턴 중
+    하나라도 아직이면 False(=채팅창을 열어 이어서 추출해야 함).
     """
-    now = now or datetime.now()
-    try:
-        hh, mm = end_time.strip().split(":")
-        end_dt = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-    except Exception:
+    patterns = room.votes.title_patterns
+    end_times = list(room.votes.end_times or [])
+    if not patterns or not end_times:
         return False
-    return now >= end_dt
-
-
-def _merge_urls(prior_urls: List[str], new_urls: List[str]) -> List[str]:
-    """이전에 이미 찾은 URL 뒤에, 이번에 새로 찾은 것 중 중복 아닌 것만 이어붙인다."""
-    seen: set = set()
-    combined: List[str] = []
-    for u in list(prior_urls) + list(new_urls):
-        key = u.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        combined.append(u)
-    return combined
+    prior_votes = list((prior or {}).get("votes") or [])
+    for idx, pattern in enumerate(patterns):
+        end_time_str = end_times[idx] if idx < len(end_times) else None
+        if not end_time_str:
+            return False
+        prior_vote = _find_prior_vote(prior_votes, pattern=pattern, vote_title="")
+        if not prior_vote or prior_vote.get("date") not in (None, today):
+            return False
+        if not prior_vote.get("urls"):
+            return False
+        last_extracted_at = prior_vote.get("last_extracted_at")
+        if not last_extracted_at:
+            return False
+        try:
+            covered = _is_after_end_time(
+                end_time_str, now=datetime.fromisoformat(last_extracted_at)
+            )
+        except Exception:
+            return False
+        if not covered:
+            return False
+    return True
 
 
 def extract_all_rooms_resumable(
@@ -297,10 +309,31 @@ def extract_all_rooms_resumable(
     for room in rooms:
         key = _room_progress_key(room.name, room.votes.title_patterns)
         prior = prior_by_key.get(key)
-        if _room_is_done(prior, today=today):
+        # end_times가 없는 방은 예전과 동일하게 한 번 성공하면 방 전체를
+        # 건너뛴다. end_times가 있는 방은 종료시간이 지나지 않았으면
+        # 이어서 추출해야 하므로(2026-07-10 사용자 요청 — "자동모드에서도
+        # 투표완료가 아니면 이어서 하게 해줘") 이 블랭킷 스킵을 건너뛰고
+        # `extract_vote_urls_for_room`이 패턴별로 개별 판단하게 한다
+        # (수동 모드 `extract_all_rooms_manual`과 동일한 구조).
+        if not room.votes.end_times and _room_is_done(prior, today=today):
             print(
                 f"\n=== {room.name} (patterns={list(key[1])}) === "
                 f"[스킵 — 이미 완료됨, URL {prior.get('url_count')}개]"
+            )
+            results.append(RoomExtractResult.from_dict(prior))
+            if on_progress:
+                on_progress(results)
+            continue
+
+        # end_times가 있는 방도, 등록된 패턴 전부가 오늘 이미 종료시간
+        # 이후까지 추출을 끝냈다면 채팅창을 열 필요가 없다(2026-07-10
+        # 사용자 요청 — "완료 판단을 투표상세 화면까지 간 다음에 하지
+        # 말고, 대화창 자체를 열기 전에 판단하게 해줘"). 패턴 중 하나라도
+        # 아직이면 False라 기존처럼 채팅창을 열어 이어서 추출한다.
+        if room.votes.end_times and _room_fully_covered_for_today(room, prior, today=today):
+            print(
+                f"\n=== {room.name} (patterns={list(key[1])}) === "
+                f"[스킵 — 채팅창 열기 전에 이미 완료 확인됨, URL {prior.get('url_count')}개]"
             )
             results.append(RoomExtractResult.from_dict(prior))
             if on_progress:
@@ -363,7 +396,7 @@ def extract_all_rooms_resumable(
                         on_progress(results)
                     continue
 
-        results.append(extract_room(room, pid, cfg))
+        results.append(extract_room(room, pid, cfg, prior=prior))
         if on_progress:
             on_progress(results)
         time.sleep(cfg.room_pause_sec)
@@ -424,9 +457,7 @@ def extract_all_rooms_manual(
                 on_progress(results)
             continue
 
-        prior_votes_by_title = {
-            v.get("vote_title"): v for v in ((prior or {}).get("votes") or [])
-        }
+        prior_votes = list((prior or {}).get("votes") or [])
 
         # 방 하나에 투표 카드가 여러 개(count>1) 있을 수 있다(2026-07-07
         # 실사용자 지적) — 예: "네이버클립, 블로그, 티스토리 공감&댓글&체류"
@@ -451,7 +482,7 @@ def extract_all_rooms_manual(
         for idx, pattern in enumerate(patterns, start=1):
             vote_title = f"{room.name} - {pattern}" if (multi and pattern) else f"{room.name} (수동)"
             end_time_str = end_times[idx - 1] if idx - 1 < len(end_times) else None
-            prior_vote = prior_votes_by_title.get(vote_title)
+            prior_vote = _find_prior_vote(prior_votes, pattern=pattern, vote_title=vote_title)
 
             # 종료시간(HH:MM)은 "오늘" 기준으로만 비교해서 날짜를 안 본다
             # (_is_after_end_time 참고) — 매일 새로 열리는 투표(예: 매일
@@ -598,6 +629,10 @@ def extract_all_rooms_manual(
 
             for vote in data.get("votes", []):
                 vote["vote_title"] = vote_title
+                # 자동/수동 모드를 오가며 이어서 추출할 때도 같은 투표를
+                # 알아볼 수 있도록, 화면 문구가 아니라 rooms.json에 등록된
+                # 패턴 문구 자체를 저장해둔다(_find_prior_vote 참고).
+                vote["title_pattern"] = pattern
                 new_urls = list(vote.get("urls") or [])
                 combined = _merge_urls(prior_urls, new_urls) if end_time_str else new_urls
                 added = len(combined) - len(prior_urls)

@@ -220,9 +220,26 @@ def _normalize_mm_dd(month: int, day: int) -> str:
 
 
 def _extract_vote_title_dates(texts: Sequence[str]) -> list[str]:
+    """
+    투표 제목("07/10 금요일 공감&투표 ⋰.˙°⌒" 형태)에서 날짜를 뽑는다.
+
+    winocr이 이 제목 한 줄을 두 줄로 쪼개 인식하는 경우가 있다(2026-07-09
+    사용자 스크린샷으로 확인 — 상단 배너 유무에 따라 제목 줄 렌더링이
+    달라지고, 뒤에 붙은 장식용 특수문자(⋰.˙°⌒ 등)가 winocr의 줄 구분을
+    흔드는 것으로 추정). 날짜와 "공감"/"투표"가 서로 다른 줄로 쪼개지면
+    아래 단일 줄 검사만으로는 못 찾으므로, 인접한 두 줄을 이어붙인 것도
+    후보로 같이 검사한다 — "이전 댓글 보기" 버튼 인식
+    (`find_prev_comment_button_pos`)에서 이미 쓰던 것과 동일한 보정 방식.
+    """
+    texts_list = list(texts)
+    candidates: list[str] = list(texts_list)
+    candidates.extend(
+        f"{texts_list[i]} {texts_list[i + 1]}" for i in range(len(texts_list) - 1)
+    )
+
     dates: list[str] = []
     seen: set[str] = set()
-    for raw in texts:
+    for raw in candidates:
         t = raw.strip()
         if not _VOTE_DATE_IN_TITLE.search(t):
             continue
@@ -1136,7 +1153,7 @@ def click_talkboard_vote_title_win(
     click_pos: Optional[tuple[float, float]] = None,
 ) -> dict:
     """톡게시판 목록에서 투표 클릭 → 상세 진입 (날짜 검증·뒤로가기 재시도)."""
-    from kakaotalk_rpa.ax import activate_app, click_at, mouse_scroll_at
+    from kakaotalk_rpa.ax import activate_app, click_at
 
     try:
         from kakaotalk_rpa.chat_harvest import _session_chat_hwnd
@@ -1358,14 +1375,20 @@ def click_talkboard_vote_title_win(
                 # "다시 투표하기"·"이전 덧글 보기" 등이 텍스트샘플에 뻔히
                 # 보이는데도 날짜만 못 읽어 이 분기를 계속 타면서 최종
                 # 메시지가 "상세화면 미확인"으로 잘못 남아 사용자가 혼란을
-                # 겪었다). 더블클릭 직후 화면이 위/아래로 살짝 스크롤돼 제목
-                # (날짜)이 화면 밖으로 밀려난 상태일 수 있어, 패널 위쪽으로
-                # 스크롤해 제목을 다시 보이게 한 뒤 재확인한다.
+                # 겪었다). 예전엔 여기서 "제목이 위로 스크롤돼 화면 밖으로
+                # 밀려났을 수 있다"고 보고 위로 스크롤했는데, 실사용자가
+                # 스크린샷으로 확인한 결과 상세 화면은 **항상 맨 위로 열려서
+                # 제목이 이미 보이는 상태**였다(2026-07-09 사용자 지적 —
+                # "이미 최상단으로 열리기 때문에 스크롤은 안 먹혀"). 그 대신
+                # 실제 원인은 winocr이 제목 한 줄("07/10 금요일 공감&투표
+                # ⋰.˙°⌒" 같은 장식 문자가 붙은 줄)을 두 줄로 쪼개 인식해
+                # `_extract_vote_title_dates`의 단일 줄 검사를 통과 못 하던
+                # 것이었다 — 인접 두 줄을 이어붙여 같이 검사하도록 그 함수를
+                # 고쳤다(위 참고). 이제 여기서는 효과 없는 스크롤 대신
+                # OCR 캐시만 무효화해 다음 반복에서 새로 읽게 한다.
                 primary = state.get("primary_date")
                 vote_dates = state.get("vote_dates") or []
                 if not primary and not vote_dates:
-                    scroll_center = (pl + w * 0.5, pt + (pb - pt) * 0.3)
-                    mouse_scroll_at(scroll_center[0], scroll_center[1], lines=6, times=2)
                     _ocr_invalidate(panel.hwnd)
                     continue
                 # 날짜는 읽혔는데 원하는 날짜가 아님 — 확정된 오답이므로 뒤로가기.

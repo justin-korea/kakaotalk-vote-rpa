@@ -742,34 +742,43 @@ def is_chat_list_search_open(pid: int) -> bool:
     return find_visible_chat_search_edit(pid) is not None
 
 
-def close_chat_list_search() -> None:
+def clear_chat_list_search_text(pid: int, *, times: int = 20) -> None:
     """
-    열려 있는 채팅방 목록 검색창 닫기.
+    열려 있는 채팅방 목록 검색창의 남은 검색어를 Esc(닫기) 대신 Ctrl+H로
+    한 글자씩 지운다.
 
-    예전엔 Tab×2 → Space로 닫았는데, 검색창에서 Tab을 한 번 누르고 Space를
-    누르거나(또는 검색창 오른쪽 부분을 클릭하면) "통합검색"이 열려버리는 걸
-    사용자가 실측으로 확인했다(2026-07-06) — 검색창 오른쪽에 통합검색
-    버튼/링크가 있어 Tab으로 포커스가 그쪽으로 넘어가 Space에 눌리는 것으로
-    보인다. Esc는 포커스 이동 없이 검색창만 안전하게 닫는다.
+    예전엔 Esc로 검색창 자체를 닫았는데(Tab×2 → Space는 검색창 오른쪽의
+    "통합검색" 버튼에 잘못 포커스가 튀는 부작용이 있어 2026-07-06에 Esc로
+    바꾼 것), 그 Esc가 카카오톡 크래시의 직접 방아쇠로 의심되어(이슈 118,
+    2026-07-10 사용자 실측 — focus_main_chat_list 안에서 재현) 검색창
+    자체는 닫지 않고, Ctrl+F로 포커스를 검색창 안으로 이동시킨 뒤 Ctrl+H
+    (한 번에 한 글자 지우기)를 연속으로 눌러 텍스트만 비운다. 검색창이
+    열려 있지 않으면 아무 것도 하지 않는다.
+
+    이 함수의 유일한 다른 호출부였던 `ensure_chat_list_search_closed`
+    (open_chat_list_search 안에서 새 검색 시작 전 정리용으로 호출)도
+    같은 크래시가 재현돼(이슈 121 직후 재실측 — 방을 목록에서 못 찾아
+    검색 경로를 탈 때도 동일 지점에서 재현) 이 함수로 통합했다(이슈
+    124) — Esc 기반 두 함수(`close_chat_list_search`,
+    `ensure_chat_list_search_closed`)는 더 이상 호출하는 곳이 없어 제거함.
     """
+    if not is_chat_list_search_open(pid):
+        return
+
+    import uiautomation as auto
+
     from kakaotalk_rpa.ax import press_shortcut
-    from kakaotalk_rpa.platform.keys import ESCAPE_KEY
+    from kakaotalk_rpa.platform.keys import KEY_H, MOD_CTRL
 
-    press_shortcut(ESCAPE_KEY)
-    time.sleep(0.35)
+    auto.SendKeys("{Ctrl}f")
+    time.sleep(0.2)
 
-
-def ensure_chat_list_search_closed(pid: int, *, max_attempts: int = 3) -> None:
-    """검색창이 열려 있으면 닫을 때까지 Tab×2·Space (닫혀 있으면 무시)."""
-    for _ in range(max_attempts):
-        if not is_chat_list_search_open(pid):
-            return
-        close_chat_list_search()
-        time.sleep(0.25)
+    for _ in range(times):
+        press_shortcut(KEY_H, flags=MOD_CTRL)
 
 
 def open_chat_list_search(pid: int) -> None:
-    """채팅 탭에서 Ctrl+F → 채팅방 목록 검색 (이미 열려 있으면 닫은 뒤 다시 연다)."""
+    """채팅 탭에서 Ctrl+F → 채팅방 목록 검색 (이미 열려 있으면 검색어만 지우고 다시 연다)."""
     import uiautomation as auto
 
     from kakaotalk_rpa.ax import activate_app
@@ -778,7 +787,12 @@ def open_chat_list_search(pid: int) -> None:
     ensure_chat_tab(pid)
     time.sleep(0.2)
 
-    ensure_chat_list_search_closed(pid)
+    # 방을 목록에서 못 찾아 검색으로 넘어가는 경로(open_room_window →
+    # click_room_via_search_now → open_room_via_chat_filter →
+    # fill_chat_filter → 여기)에서도 방 이동 카카오톡 크래시가 재현돼(이슈
+    # 124, 2026-07-10) — focus_main_chat_list()에서 이미 확인된 것과
+    # 같은 Esc 방아쇠로 보고 동일하게 Ctrl+H 기반으로 정리한다(이슈 118/119).
+    clear_chat_list_search_text(pid)
 
     auto.SendKeys("{Ctrl}f")
     time.sleep(0.4)

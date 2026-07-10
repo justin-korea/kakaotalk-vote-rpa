@@ -27,7 +27,7 @@ import json
 import re
 import threading
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -132,6 +132,13 @@ class BloggerCache:
         self.path = path
         self._data: dict[str, dict] = {}  # key: 검증된 blog_id
         self._id_index: Optional[dict[str, str]] = None  # 정규화된 id → blog_id 키
+        # 읽기 실패 시 True — save()가 이 상태에서 그대로 저장하면 방금
+        # 못 읽은 기존 데이터(수천 건 누적된 이력 포함) 전체를 빈 값으로
+        # 덮어써버린다(2026-07-10 실사용자 실측 — 원인 불명의 읽기 실패
+        # 한 번으로 6,024건이던 캐시가 628건까지 줄어든 사고, git 이력에서
+        # 복구함). 절대 값을 잃으면 안 되는 파일이라 안전한 쪽(저장 생략)을
+        # 택한다.
+        self._load_failed = False
         self._load()
 
     def _load(self) -> None:
@@ -139,8 +146,17 @@ class BloggerCache:
             return
         try:
             self._data = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            import sys
+
+            print(
+                f"[경고] blogger_cache.json 읽기 실패({exc}) — 이번 실행은 "
+                "빈 캐시로 시작하지만, 기존 파일 내용을 잃지 않도록 이번 "
+                "실행에서는 저장(save)을 생략합니다.",
+                file=sys.stderr,
+            )
             self._data = {}
+            self._load_failed = True
 
     def _ensure_id_index(self) -> dict[str, str]:
         """
@@ -191,12 +207,19 @@ class BloggerCache:
             return None
 
     def save(self) -> None:
+        if self._load_failed:
+            # 이번 인스턴스가 기존 파일을 못 읽고 시작했으면, 지금 이대로
+            # 저장하는 건 "못 읽은 원래 내용"을 이번에 새로 쌓인(적을 수
+            # 있는) 데이터로 덮어써버리는 것과 같다 — 절대 하지 않는다.
+            return
         with _lock:
             try:
-                self.path.write_text(
+                tmp_path = self.path.with_name(self.path.name + ".tmp")
+                tmp_path.write_text(
                     json.dumps(self._data, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
+                tmp_path.replace(self.path)
             except Exception:
                 pass
 
@@ -223,7 +246,7 @@ class BloggerCache:
         entry = BloggerEntry(
             blog_id=blog_id,
             ocr_id=ocr_id or "",
-            last_seen=datetime.now(timezone.utc).isoformat(),
+            last_seen=datetime.now().isoformat(),
         )
         self._data[blog_id] = entry.to_dict()
         self._id_index = None  # 새 항목이 추가됐으니 id 역인덱스를 다시 만들게 한다

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
@@ -227,5 +227,5 @@ class RoomRegistry:
         if chat_id:
             room.chat_id = str(chat_id)
         room.verified = verified
-        room.last_found_at = datetime.now(timezone.utc).isoformat()
+        room.last_found_at = datetime.now().isoformat()
         return room
