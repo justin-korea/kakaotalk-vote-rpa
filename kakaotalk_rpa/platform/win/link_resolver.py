@@ -136,6 +136,27 @@ def open_dedicated_browser_window(url: str = "about:blank") -> Optional[int]:
     return hwnd
 
 
+def open_url_in_browser(url: str) -> None:
+    """가장 최근에 쓴 브라우저 창(전용 창)의 새 탭으로 url을 연다.
+
+    댓글 원문을 클립보드로 읽으면 단축 주소(naver.me 등)가 글자 그대로
+    들어온다 — 카카오톡에서 링크를 클릭하는 대신 이 함수로 직접 열고
+    `click_link_and_resolve_url`의 주소창 대기 로직을 그대로 재사용해 최종
+    주소를 얻는다(2026-11-15 사용자 요청).
+    """
+    exe = _find_browser_exe()
+    if exe:
+        try:
+            subprocess.Popen([exe, url], shell=False)
+            return
+        except Exception:
+            pass
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def read_address_bar(hwnd: int) -> Optional[str]:
     """브라우저 창의 주소창 값 (UIA ValuePattern) — 일반 브라우저는 정확히 읽힌다."""
     import uiautomation as auto
@@ -217,6 +238,12 @@ def _close_current_tab(hwnd: int) -> None:
 # contents?...). 이 도메인들에 머물러 있는 동안은 "안정화(2회 연속 무변화)"를
 # 최종 확정 신호로 믿지 않는다 — 그냥 다음 홉 응답이 느린 것뿐일 수 있다.
 _TRANSIENT_REDIRECT_MARKERS = ("naver.me", "m.site.naver.com", "link.naver.com")
+# naver.me 등 다단계 리다이렉트는 6초로는 부족한 경우가 있다(2026-09-03
+# 사용자 실측 — 11번은 수집됐는데 바로 다음 12번 naver.me는 타임아웃).
+_TRANSIENT_REDIRECT_MIN_SEC = 12.0
+# naver.me 등 다단계 리다이렉트는 6초로는 부족한 경우가 있다(2026-09-03
+# 사용자 실측 — 11번은 수집됐는데 바로 다음 12번 naver.me는 타임아웃).
+_TRANSIENT_REDIRECT_MIN_SEC = 12.0
 
 
 def _is_transient_redirect(url: str) -> bool:
@@ -232,6 +259,7 @@ def click_link_and_resolve_url(
     timeout: float = 4.0,
     settle_sec: float = 0.3,
     close_tab_after: bool = True,
+    expect_transient_redirect: bool = False,
 ) -> Optional[str]:
     """
     click_fn(x, y)로 댓글의 링크를 클릭한 뒤, browser_hwnd의 주소창이 바뀔
@@ -246,6 +274,9 @@ def click_link_and_resolve_url(
     리다이렉트 중간 단계일 수 있어, 몇 차례 더 읽어 더 이상 안 바뀔 때까지
     확인한 뒤에야 최종 값으로 확정한다.
 
+    expect_transient_redirect=True(단축 URL 클릭)면 첫 주소 변경 대기·중계
+    도메인 폴링 상한을 더 길게 잡는다.
+
     **2026-07-07 실사용자 검수로 드러난 추가 문제**: naver.me → clip.naver.com
     한 번이 아니라, naver.me → m.site.naver.com → clip.naver.com처럼 중간
     도메인을 한 번 더 거치는 리다이렉트 체인이 있다 — 이 경우 기존 안정화
@@ -254,12 +285,14 @@ def click_link_and_resolve_url(
     반환됐다(검수 대조 결과 10% 오류의 대다수가 이 패턴). 그래서 현재
     주소가 이런 임시 중계 도메인(`_TRANSIENT_REDIRECT_MARKERS`)에 머물러
     있는 동안은 안정화 판정을 쓰지 않고, 도메인이 바뀌거나 넉넉한 상한
-    (`max(timeout, 6.0)`초)에 도달할 때까지 계속 폴링한다.
+    (`max(timeout, _TRANSIENT_REDIRECT_MIN_SEC)`초)에 도달할 때까지 계속
+    폴링한다.
     """
+    initial_timeout = max(timeout, _TRANSIENT_REDIRECT_MIN_SEC) if expect_transient_redirect else timeout
     before_url = read_address_bar(browser_hwnd) or ""
     click_fn(click_pos[0], click_pos[1])
 
-    deadline = time.time() + timeout
+    deadline = time.time() + initial_timeout
     changed_url: Optional[str] = None
     while time.time() < deadline:
         time.sleep(0.15)
@@ -274,7 +307,9 @@ def click_link_and_resolve_url(
     result = changed_url
     stable_rounds = 0
     normal_deadline = time.time() + max(settle_sec * 4, 1.2)
-    transient_deadline = time.time() + max(timeout, 6.0)
+    transient_deadline = time.time() + max(
+        timeout, _TRANSIENT_REDIRECT_MIN_SEC if expect_transient_redirect else 6.0
+    )
     while True:
         limit = transient_deadline if _is_transient_redirect(result) else normal_deadline
         if time.time() >= limit:

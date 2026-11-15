@@ -302,28 +302,41 @@ def open_room_window(
         return root, scope, title
 
     # 2) 목록에서 이름 인식 즉시 더블클릭 (새 글로 위치 바뀌기 전)
+    from kakaotalk_rpa.console import trace
+
     activate_app(pid)
     _ensure_chat_tab(app_root(pid))
     try:
-        click_room_in_chatlist_now(pid, room_name)
-    except Exception:
+        matched = click_room_in_chatlist_now(pid, room_name)
+        trace(f"방열기_목록직접클릭 matched={matched!r}")
+    except Exception as exc:
         # 목록에 안 보이면 검색 — 결과도 발견 즉시 클릭
-        click_room_via_search_now(pid, room_name)
+        trace(f"방열기_목록직접클릭_실패({exc}) → 검색 전환")
+        matched = click_room_via_search_now(pid, room_name)
+        trace(f"방열기_검색클릭 matched={matched!r}")
 
     time.sleep(pause_sec)
     root, scope, title = find_chat_root(pid, room_name)
+    trace(f"방열기_1차검증 scope={scope!r} title={title!r}")
     if scope != "window" or not _room_name_matches(title, room_name):
         # 목록이 밀렸을 수 있음 → 다시 찾아 즉시 클릭
         try:
-            click_room_in_chatlist_now(pid, room_name)
-        except Exception:
-            click_room_via_search_now(pid, room_name)
+            matched = click_room_in_chatlist_now(pid, room_name)
+            trace(f"방열기_재시도_목록직접클릭 matched={matched!r}")
+        except Exception as exc:
+            trace(f"방열기_재시도_목록직접클릭_실패({exc}) → 검색 전환")
+            matched = click_room_via_search_now(pid, room_name)
+            trace(f"방열기_재시도_검색클릭 matched={matched!r}")
         time.sleep(pause_sec)
         root, scope, title = find_chat_root(pid, room_name)
+        trace(f"방열기_2차검증 scope={scope!r} title={title!r}")
 
     if scope != "window" or not _room_name_matches(title, room_name):
         raise RuntimeError(
-            f"잘못된 방 열림: 기대={room_name!r} 실제={title!r}"
+            f"잘못된 방 열림: 기대={room_name!r} 실제={title!r} "
+            "— 카카오톡에서 방 이름이 실제로 바뀌었을 수 있습니다. "
+            "채팅방 목록에서 이 방의 실제 제목을 확인하고 rooms.json의 "
+            "name과 정확히 일치하는지 확인하세요."
         )
 
     _focus_chat_window(pid, root, room_name)
@@ -656,9 +669,13 @@ def get_mouse_pos() -> tuple[float, float]:
 
 def load_vote_tab_layout(path: Path = VOTE_TAB_POS_FILE) -> Optional[dict]:
     """패널 상대 좌표: y_from_top, x_fraction (창 크기 달라도 동일)."""
-    if not path.exists():
-        return None
+    # OneDrive 등 클라우드 동기화 폴더에서 파일이 잠깐 "장치 없음" 상태로
+    # 보일 때가 있다(2026-07-11 실사용자 실측, win_layout.json에서 같은
+    # OSError [WinError 433] 확인) — exists() 호출 자체도 read_text와 함께
+    # 보호해야 이 함수를 쓰는 호출부가 연쇄로 죽지 않는다.
     try:
+        if not path.exists():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
         if "y_from_top" in data and "x_fraction" in data:
             return {
@@ -787,19 +804,54 @@ def _dismiss_network_error_win(pid: int, panel_hwnd: int) -> bool:
     톡게시판에 뜬 네트워크 오류 알림("네트워크 연결상태를 확인하거나 잠시 후
     다시 시도해 주세요. (504)" 등)을 닫는다.
 
-    실측 스크린샷 확인(2026-07-06): 이 알림은 커스텀 렌더링 패널이 아니라
-    "확인" 버튼 하나짜리 표준 모달 대화상자로 뜬다 — OCR로 버튼 좌표를 찾아
-    클릭하는 것보다, 기본 버튼을 그냥 Enter로 확인하는 편이 더 간단하고
-    확실하다(사용자 지시).
+    2026-07-06엔 이 알림이 "확인" 버튼 하나짜리 표준 모달이라 Enter만으로
+    충분하다고 판단했었다(OCR로 버튼 좌표를 찾는 것보다 간단하다는 이유).
+    그런데 2026-07-13 실사용자 재현 — "주소추출을 위해 클릭하거나 이전
+    댓글 보기를 클릭할 때 응답이 지연되면 이 팝업이 뜨는데" 그대로 막혀
+    진행이 안 되는 경우가 있었다. Enter 단독은 이 알림에 실제 키보드
+    포커스가 가 있지 않으면(다른 창이 계속 포커스를 쥐고 있으면) 안
+    먹힐 수 있다 — 그래서 이제 (1) 창을 먼저 전면으로 올리고(2) "확인"
+    버튼을 OCR로 찾아 직접 클릭, (3) 그래도 안 닫혀 있으면 스페이스바까지
+    순서대로 시도한다(2026-07-13 사용자 요청 — "확인 버튼을 클릭하거나
+    포커스를 팝업에 위치시키고 스페이스바를 눌러서 닫고 진행"). 같은
+    문제가 반복되면 감지 하나에만 의존하지 말고 복구 경로를 다각화한다.
     """
     from kakaotalk_rpa.platform.win.talkboard import has_network_error_win
 
     if not has_network_error_win(panel_hwnd):
         return False
     from kakaotalk_rpa.console import trace
+    from kakaotalk_rpa.platform.keys import KEY_SPACE
 
-    trace("네트워크 오류 알림 감지 → Enter로 확인")
+    trace("네트워크 오류 알림 감지 → 닫기 시도")
+    try:
+        from kakaotalk_rpa.platform.win.chat_window import _force_foreground
+
+        _force_foreground(panel_hwnd)
+        time.sleep(0.15)
+    except Exception:
+        pass
+
     press_shortcut(KEY_RETURN)
+    time.sleep(0.3)
+    if not has_network_error_win(panel_hwnd):
+        return True
+
+    try:
+        from kakaotalk_rpa.platform.win.ocr import find_label_pos
+
+        pos = find_label_pos(panel_hwnd, "확인")
+        if pos:
+            trace(f"Enter로 안 닫힘 → '확인' 버튼 위치({pos}) 직접 클릭")
+            click_at(pos[0], pos[1])
+            time.sleep(0.3)
+            if not has_network_error_win(panel_hwnd):
+                return True
+    except Exception:
+        pass
+
+    trace("'확인' 버튼 클릭도 안 됨 → 포커스 위치에서 스페이스바로 재시도")
+    press_shortcut(KEY_SPACE)
     time.sleep(0.3)
     return True
 
@@ -965,8 +1017,15 @@ def _wait_vote_list(
     """
     투표 목록이 보일 때까지 대기.
     wait_sec 동안 없으면 탭 좌우 이동으로 새로고침 후 재대기.
+
+    매 회차 진입 전 OCR 캐시를 무효화한다(2026-07-13 실사용자 실측 —
+    `ensure_talkboard_vote_tab_win`에서 같은 원인으로 확정된 버그와 동일:
+    OCR 캐시 TTL이 0.35초인데 이 while 루프는 0.2초 간격으로 도는데도
+    한 번도 invalidate를 안 해서, 캐시 창 안에 들어오는 반복은 화면을
+    다시 캡처하지 않고 예전 결과를 그대로 재사용했다).
     """
     from kakaotalk_rpa.console import trace
+    from kakaotalk_rpa.platform.win.ocr import invalidate as _ocr_invalidate
 
     nudges = 0
     directions = ("left", "right")
@@ -974,6 +1033,10 @@ def _wait_vote_list(
         trace(f"투표목록 대기 {attempt + 1}/{max_nudges + 1}회차 시작 (최대 {wait_sec}초)")
         deadline = time.time() + wait_sec
         while time.time() < deadline:
+            panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+            panel_hwnd = getattr(panel, "hwnd", None)
+            if panel_hwnd:
+                _ocr_invalidate(panel_hwnd)
             sig = _panel_tab_signature(pid)
             if sig.get("vote_count", 0) >= 1:
                 detail = f"투표제목={sig['vote_count']}"
@@ -986,8 +1049,6 @@ def _wait_vote_list(
                     "nudges": nudges,
                     "detail": detail,
                 }
-            panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
-            panel_hwnd = getattr(panel, "hwnd", None)
             if panel_hwnd and _dismiss_network_error_win(pid, panel_hwnd):
                 # 오류 알림을 확인했으면 즉시 새로고침을 유도한다
                 trace("네트워크 오류 알림 감지 → Enter로 확인 후 탭 새로고침")
@@ -2123,12 +2184,19 @@ def open_talkboard(pid: int, room_name: str) -> dict:
     }
 
 
-def open_talkboard_vote_tab(pid: int, room_name: str, *, click_vote_tab: bool = True) -> dict:
+def open_talkboard_vote_tab(
+    pid: int,
+    room_name: str,
+    *,
+    click_vote_tab: bool = True,
+    board: Optional[dict] = None,
+) -> dict:
     """
     STEP 3~5 — 톡게시판(공지) 진입 후 (선택) 투표 탭.
     click_vote_tab=False 이면 3+4단계만 수행.
+    board를 주면(이미 톡게시판을 열어둔 결과) 3+4단계를 다시 하지 않는다.
     """
-    board = open_talkboard(pid, room_name)
+    board = board or open_talkboard(pid, room_name)
     if board.get("status") != "ok":
         return board
 
@@ -2352,6 +2420,20 @@ def list_vote_cards(
     return cards
 
 
+_VOTE_TITLE_DATE_RE = re.compile(
+    r"(\d{1,2})\s*/\s*(\d{1,2})|(\d{1,2})\s*월\s*(\d{1,2})(?!\d)"
+)
+
+
+def _vote_title_date(title: str) -> Optional[str]:
+    """투표 제목의 날짜를 "MM/DD"로 — "11/15 …"·"11월 15일 …" 둘 다. 없으면 None."""
+    m = _VOTE_TITLE_DATE_RE.search(title or "")
+    if not m:
+        return None
+    month, day = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    return f"{int(month):02d}/{int(day):02d}"
+
+
 def select_vote_cards(
     cards: List[tuple[Any, str, float]],
     settings: VoteSettings,
@@ -2367,8 +2449,16 @@ def select_vote_cards(
             return [(el, title)]
         return []
 
+    # count>1(다중 패턴) 방에서는 이 지름길을 타면 안 된다 — 패턴 중
+    # 아무거나 하나만 맞아도 화면에서 가장 먼저 보이는 카드 1개만 반환해
+    # 버려서, 예를 들어 patterns=['공감1','공감2']인 방에서 화면상 더
+    # 위에 있는 카드가 우연히 '공감2'면 '공감1' 대신 '공감2'가 뽑히는
+    # 사고가 있었다(2026-07-10 실사용자 로그로 확인 — 51번 방에서 공감1을
+    # 요청했는데 공감2 상세로 들어감). count==1일 때만(기존 1~4번방처럼
+    # 패턴 하나·투표 하나인 경우) 이 지름길을 쓰고, 그 외엔 아래 패턴별
+    # 최적 매칭 로직으로 넘어간다.
     date_labels = settings.target_date_labels()
-    if date_labels:
+    if date_labels and settings.effective_count() == 1:
         patterns = settings.title_patterns
         for el, title, _y in cards:
             if not any(lbl in title for lbl in date_labels):
@@ -2385,6 +2475,17 @@ def select_vote_cards(
     selected: List[tuple[Any, str]] = []
     used: set[str] = set()
 
+    # 대상 날짜가 정해져 있으면 제목의 날짜가 그 날짜인 카드에서만 고른다.
+    # 같은 이름의 투표가 날마다 올라오고(전날 밤이면 내일 투표가 목록 맨 위),
+    # 이름이 거의 같은 다른 종류(「…공감+2분체류」와 「…공감+댓글」)도 섞여
+    # 있어, 날짜를 안 보면 가장 위에 있는 다른 날 투표가 뽑혔다(2026-11-15
+    # 실측·사용자 확인). 다른 날짜로 읽힌 카드는 후보에서 뺀다. 날짜를 못
+    # 읽은 카드는 남겨 두되(상세 화면에서 날짜를 다시 확인한다), 패턴 유사도가
+    # 같으면 대상 날짜가 확인된 카드를 먼저 고른다.
+    dated = {title: _vote_title_date(title) for _el, title, _y in cards}
+    use_date = bool(date_labels) and any(dated.values())
+    pool = [c for c in cards if not use_date or dated[c[1]] is None or dated[c[1]] in date_labels]
+
     for pattern in patterns:
         if len(selected) >= count:
             break
@@ -2395,19 +2496,19 @@ def select_vote_cards(
         # 둔다(오답을 억지로 고르는 것보다 안전).
         best_el = None
         best_title: Optional[str] = None
-        best_ratio = 0.0
-        for el, title, _y in cards:
+        best_key = (0.0, False)
+        for el, title, _y in pool:
             if title in used:
                 continue
-            ratio = _pattern_match_ratio(pattern, title)
-            if ratio > best_ratio:
-                best_ratio = ratio
+            key = (_pattern_match_ratio(pattern, title), dated[title] is not None)
+            if key > best_key:
+                best_key = key
                 best_el, best_title = el, title
-        if best_title is not None and best_ratio >= _PATTERN_MATCH_MIN_RATIO:
+        if best_title is not None and best_key[0] >= _PATTERN_MATCH_MIN_RATIO:
             selected.append((best_el, best_title))
             used.add(best_title)
 
-    if len(selected) < count:
+    if len(selected) < count and not use_date:
         for el, title, _y in cards:
             if title in used:
                 continue
@@ -2540,6 +2641,21 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
         except Exception:
             return False
 
+    def _wait_until_closed(hwnd: int, *, timeout: float = 1.5) -> bool:
+        """
+        WM_CLOSE는 비동기라, 보내자마자 고정 sleep만 하고 넘어가면 창이 실제로
+        사라지기 전에 다음 방 처리가 시작될 수 있다(2026-07-10 실사용자 로그 —
+        이 방 정리 직후 다음 방의 목록 더블클릭이 아직 안 사라진 이전 창에
+        먹혀 새 방이 전혀 안 열리는 사고로 이어짐). 실제로 창이 사라질 때까지
+        폴링한다.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not win32gui.IsWindow(hwnd):
+                return True
+            time.sleep(0.05)
+        return not win32gui.IsWindow(hwnd)
+
     try:
         fg = win32gui.GetForegroundWindow()
         fg_text = win32gui.GetWindowText(fg) if fg else ""
@@ -2560,8 +2676,7 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
                     trace("방_정리 — 톡게시판으로 판별된 hwnd가 메인 창이라 닫지 않고 건너뜀")
                 else:
                     win32gui.PostMessage(shell, win32con.WM_CLOSE, 0, 0)
-                    time.sleep(0.3)
-                    talkboard_closed = True
+                    talkboard_closed = _wait_until_closed(shell)
     except Exception:
         pass
 
@@ -2571,8 +2686,7 @@ def _close_room_after_extraction(pid: int, room_name: str) -> dict:
                 trace("방_정리 — 채팅창으로 판별된 hwnd가 메인 창이라 닫지 않고 건너뜀")
             else:
                 win32gui.PostMessage(resolved_chat, win32con.WM_CLOSE, 0, 0)
-                time.sleep(0.3)
-                chat_closed = True
+                chat_closed = _wait_until_closed(resolved_chat)
     except Exception:
         pass
 
@@ -2735,6 +2849,8 @@ def load_comments_and_harvest_urls(
     activate_app(pid)
     ordered: List[str] = []
     seen: set[str] = set()
+    video_by_key: dict[str, str] = {}
+    clip_history: List[str] = []
     clicks = 0
     harvest_passes = 0
     min_seq: Optional[int] = None
@@ -2853,7 +2969,16 @@ def _extract_trailing_post_id(words: List[str], *, text: str = "") -> tuple[Opti
     찾는다 — 맞는 게 없으면(OCR이 번호를 여러 조각으로 쪼갰거나 붙여버린 경우)
     None을 반환해 호출부가 안전하게 클릭 확인으로 넘어가게 한다(틀린 번호를
     만드는 것보다 안전).
+
+    쿼리스트링형(`PostView.naver?blogId=...&logNo=...`, 2026-07-13 사용자
+    제보)은 게시글 번호가 `logNo=` 파라미터로 명시돼 있어, 자릿수를 추정할
+    필요 없이 그대로 뽑을 수 있다 — 길이 가정(12자리/8자리)보다 더
+    정확하므로 이 형태부터 우선 확인한다.
     """
+    m = _URL_QUERY_POST_ID_RE.search(text)
+    if m:
+        return m.group(1), False
+
     for raw in reversed(words):
         for m in _DIGITS_RE.findall(raw):
             if len(m) == _POST_ID_LEN:
@@ -2896,10 +3021,23 @@ def _normalize_ocr_misreads(text: str) -> str:
 # 처럼 나오는 경우도 함께 허용.
 _URL_BLOG_ID_RE = re.compile(r"naver\.com/([A-Za-z0-9_.\-]+)/(?:c[lI]ip/)?\d{6,}", re.I)
 
+# 쿼리스트링형(`.../PostView.naver?blogId=xxx&logNo=1234...`, 2026-07-13
+# 사용자 제보)은 blog_id가 경로가 아니라 `blogId=` 파라미터 값이라 위
+# 경로형 정규식으로는 못 잡는다(경로형은 "naver.com/{id}/숫자" 형태를
+# 요구하는데, 쿼리형은 "naver.com/PostView.naver?blogId=..."라 "/" 뒤에
+# 숫자가 바로 안 와 매칭 자체가 실패) — 그 결과 blog_id 추출이 실패해
+# 캐시 조회를 아예 못 하고 항상 클릭으로 넘어가고 있었다.
+_URL_QUERY_BLOG_ID_RE = re.compile(r"blogid=([^&\s]+)", re.I)
+_URL_QUERY_POST_ID_RE = re.compile(r"logno=(\d+)", re.I)
+
 
 def _extract_url_blog_id(text: str) -> Optional[str]:
     """댓글 링크 텍스트(OCR 이어붙임)에서 blog_id 후보를 추출(참고용, 부정확 가능)."""
-    m = _URL_BLOG_ID_RE.search(_normalize_ocr_misreads(text))
+    normalized = _normalize_ocr_misreads(text)
+    m = _URL_BLOG_ID_RE.search(normalized)
+    if m:
+        return m.group(1)
+    m = _URL_QUERY_BLOG_ID_RE.search(normalized)
     return m.group(1) if m else None
 
 
@@ -2937,6 +3075,8 @@ _ALWAYS_CLICK_MARKERS = (
     "mediatype=vod",
     "mediaid=",
 )
+# naver.me 등은 다단계 리다이렉트·연속 클릭 시 브라우저 응답이 느려질 수 있다.
+_SHORT_URL_CLICK_TIMEOUT_SEC = 12.0
 
 
 def _must_click_url_text(text: str) -> bool:
@@ -3023,7 +3163,14 @@ def load_comments_and_harvest_urls_via_click(
     새 구간부터 쌓이기 시작"하는 동작이 나온다. url순번을 못 읽은 행은
     안전하게(놓치지 않도록) 그냥 처리한다.
     """
-    from kakaotalk_rpa.blogger_cache import BloggerCache, normalize_blog_url
+    from kakaotalk_rpa.blogger_cache import BloggerCache
+    from kakaotalk_rpa.naver_clip_url import (
+        add_url_with_clip_dedup,
+        choose_history_url,
+        clip_video_identity_key,
+        normalize_harvested_url,
+        prefer_richer_clip_url,
+    )
     from kakaotalk_rpa.platform.win.link_resolver import (
         close_window,
         click_link_and_resolve_url,
@@ -3056,17 +3203,15 @@ def load_comments_and_harvest_urls_via_click(
         activate_app(pid)
     ordered: List[str] = []
     seen: set[str] = set()
-    # url.lower() → 작성자가 직접 적은 댓글 순번(url순번, 2026-07-09 사용자
-    # 요청) — OCR 오독 가능성이 있어 표시 번호로는 안 쓰고(이슈 96),
-    # (1) 검수용 로그(프로그램 번호와 비교) (2) resume_from_seq 스킵 판단에만
-    # 쓴다. 못 읽은 URL은 이 dict에 없다.
-    url_seqs: dict[str, int] = {}
+    video_by_key: dict[str, str] = {}
+    clip_history: List[str] = []
     skipped_before_resume = 0
     clicks = 0
     min_seq: Optional[int] = None
     miss = 0
     cache_hits = 0
     clicked_new = 0
+    clipboard_rows = 0
     browser_hwnd: Optional[int] = None
     all_seqs_seen: set[int] = set()
     # 마지막으로 새 내용을 찾아낸 스크롤 비율과, 4개 비율 전체를 훑어보는
@@ -3082,6 +3227,44 @@ def load_comments_and_harvest_urls_via_click(
     processed_rows: set[tuple[Optional[str], str]] = set()
 
     panel = _talkboard_panel(pid)
+    # 병목 진단(2026-07-13 실측 로그) — 톡게시판 패널을 찾는
+    # find_talkboard_panel은 MoimFeedView가 네이티브 접근성 트리에 내용을
+    # 거의 안 드러내(<=2개, `_panel_texts` 참고) 매번 OCR로 보충하는데, 이
+    # 탐색이 스크롤 스텝마다(harvest_links_in_view·ocr_seqs_in_view) +
+    # 클릭마다(refocus_kakao) 전부 새로 실행되고 있었다 — 로그 계산 결과
+    # 전체 시간의 63%(재포커스 31.9% + OCR_ko 31.3%)가 여기 들어갔다. 패널
+    # hwnd는 이 함수 호출 내내(방을 새로 열지 않는 한) 그대로이므로, 마지막
+    # 으로 찾은 hwnd가 아직 유효한 창이면(win32gui.IsWindow) 다시 찾지 않고
+    # 재사용한다 — 창이 닫히는 등 무효해졌을 때만 전체 탐색으로 복귀한다.
+    # 위 `panel`(1단계 루프가 자체적으로 주기 재조회하며 계속 갱신하는
+    # 값)에서 미리 채워두지 않는다 — 1단계가 그 사이 다른 hwnd로 갱신했을
+    # 수 있어, 여기서도 첫 실제 사용 시점에 새로 확인하는 편이 안전하다.
+    _cached_panel_hwnd: Optional[int] = None
+
+    def _resolve_panel_hwnd() -> Optional[int]:
+        nonlocal _cached_panel_hwnd
+        if _cached_panel_hwnd is not None:
+            try:
+                import win32gui
+
+                if win32gui.IsWindow(_cached_panel_hwnd):
+                    return _cached_panel_hwnd
+            except Exception:
+                pass
+        p = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+        hwnd = getattr(p, "hwnd", None) if p else None
+        if hwnd:
+            _cached_panel_hwnd = hwnd
+        return hwnd
+
+    def _current_harvest_roots() -> List[Any]:
+        """_vote_harvest_roots(pid)의 캐시 버전 — 위 _resolve_panel_hwnd 참고."""
+        hwnd = _resolve_panel_hwnd()
+        if hwnd:
+            from kakaotalk_rpa.platform.win.ax import HwndElement
+
+            return [HwndElement(hwnd)]
+        return _vote_harvest_roots(pid)  # 폴백(패널 못 찾을 때)
 
     if resume_from_seq is not None:
         from kakaotalk_rpa.console import trace
@@ -3091,7 +3274,7 @@ def load_comments_and_harvest_urls_via_click(
     def ocr_seqs_in_view() -> List[int]:
         """현재 화면에 보이는 댓글 순번(OCR, 참고용) — 커버리지 확인에만 사용."""
         seqs: List[int] = []
-        for root in _vote_harvest_roots(pid):
+        for root in _current_harvest_roots():
             hwnd = getattr(root, "hwnd", None)
             if not hwnd:
                 continue
@@ -3127,8 +3310,7 @@ def load_comments_and_harvest_urls_via_click(
             from kakaotalk_rpa.platform.win.chat_window import _force_foreground
             from kakaotalk_rpa.platform.win.talkboard import find_talkboard_shell_hwnd
 
-            panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
-            panel_hwnd = getattr(panel, "hwnd", None)
+            panel_hwnd = _resolve_panel_hwnd()
             if panel_hwnd:
                 shell = find_talkboard_shell_hwnd(pid, panel_hwnd, chat_hwnd=_session_chat_hwnd)
                 _force_foreground(shell or panel_hwnd)
@@ -3148,19 +3330,116 @@ def load_comments_and_harvest_urls_via_click(
                 pass
         trace("refocus_kakao 실패 — 메인 창으로 폴백하지 않고 포커스 유지")
 
+    def _progress_count() -> int:
+        """
+        "스크롤했더니 새 내용이 나왔는가"를 재는 값. OCR 경로는 순번 개수만
+        세지만, 클립보드 경로는 읽은 댓글 수도 더한다 — 댓글에 순번을 안 쓰는
+        방에서는 순번 개수가 늘지 않아, 새 댓글이 계속 나오는데도 "새 내용
+        없음"으로 일찍 끝났다(2026-11-15 실측: 140여 개 중 47개만 수집).
+        """
+        return len(all_seqs_seen) + clipboard_rows
+
+    def harvest_comments_via_clipboard() -> Optional[int]:
+        """
+        화면에 보이는 댓글 원문을 우클릭 메뉴(전체선택 → 복사)로 읽어 URL을
+        모은다(2026-11-15, `platform/win/comment_clipboard.py` 참고). 텍스트가
+        정확하므로 링크 클릭·캐시 재구성·OCR 순번 판독이 필요 없다.
+
+        댓글을 하나도 못 읽으면 None을 돌려줘 호출부가 기존 OCR 경로로
+        폴백하게 한다.
+        """
+        nonlocal clicked_new, clipboard_rows, skipped_before_resume
+        from kakaotalk_rpa.console import trace
+        from kakaotalk_rpa.platform.win.comment_clipboard import (
+            parse_comment,
+            scan_comments_in_view,
+        )
+        from kakaotalk_rpa.platform.win.link_resolver import (
+            _is_transient_redirect,
+            open_url_in_browser,
+        )
+
+        hwnd = _resolve_panel_hwnd()
+        if not hwnd:
+            return None
+        t0 = time.monotonic()
+        texts = scan_comments_in_view(hwnd, known=processed_rows)
+        if not texts:
+            return None
+        added = 0
+        new_rows = 0
+        for text in texts:
+            if text in processed_rows:
+                continue
+            processed_rows.add(text)
+            new_rows += 1
+            clipboard_rows += 1
+            seq, urls = parse_comment(text)
+            if seq is not None:
+                all_seqs_seen.add(seq)
+                if resume_from_seq is not None and seq < resume_from_seq:
+                    skipped_before_resume += 1
+                    continue
+            for url in _filter_urls(urls):
+                via_browser = False
+                if _is_transient_redirect(url):
+                    # 단축 주소는 전용 브라우저에서 직접 열어 최종 주소로 푼다.
+                    bh = ensure_browser()
+                    resolved = None
+                    if bh:
+                        resolved = click_link_and_resolve_url(
+                            (0.0, 0.0),
+                            bh,
+                            click_fn=lambda _x, _y, u=url: open_url_in_browser(u),
+                            timeout=_SHORT_URL_CLICK_TIMEOUT_SEC,
+                            expect_transient_redirect=True,
+                        )
+                        refocus_kakao()
+                    trace(f"단축 주소 해석 {url!r} -> {resolved!r}")
+                    if resolved and not _is_transient_redirect(resolved):
+                        if not resolved.startswith("http"):
+                            resolved = "https://" + resolved.lstrip("/")
+                        url = resolved
+                        via_browser = True
+                if add_url_with_clip_dedup(ordered, video_by_key, seen, url):
+                    added += 1
+                    if via_browser:
+                        clicked_new += 1
+        trace(
+            f"클립보드 수집 — {time.monotonic() - t0:.1f}s 소요, 화면 댓글 {len(texts)}개"
+            f"(신규 {new_rows}개), 신규 URL {added}개"
+        )
+        return added
+
     def harvest_links_in_view() -> int:
         nonlocal cache_hits, clicked_new, skipped_before_resume
         from kakaotalk_rpa.console import trace
 
+        via_clipboard = harvest_comments_via_clipboard()
+        if via_clipboard is not None:
+            return via_clipboard
+
         t0 = time.monotonic()
         added = 0
         skipped_this_call = 0
-        for root in _vote_harvest_roots(pid):
+        # 병목 진단용 세부 시간(2026-07-13 사용자 요청 — 106개 추출에 걸린
+        # 시간을 로그로 분석했더니, 클릭 시간(전체의 ~11%)은 병목이 아니고
+        # harvest_links_in_view 안의 나머지 ~89%가 뭔지가 더 궁금해짐). OCR
+        # 캡처(en/ko 두 번)·클릭 후 재포커스(refocus_kakao)에 실제로 얼마나
+        # 쓰이는지 나눠서 남긴다 — 다음 실행 로그로 정확한 원인을 좁힌다.
+        ocr_en_time = 0.0
+        ocr_ko_time = 0.0
+        refocus_time = 0.0
+        click_time = 0.0
+        for root in _current_harvest_roots():
             hwnd = getattr(root, "hwnd", None)
             if not hwnd:
                 continue
             invalidate(hwnd)
-            for cand in find_url_rows(hwnd)[:max_links_per_view]:
+            t_ocr_en = time.monotonic()
+            rows = find_url_rows(hwnd)[:max_links_per_view]
+            ocr_en_time += time.monotonic() - t_ocr_en
+            for cand in rows:
                 text = cand.get("text") or ""
                 words = cand.get("words") or []
                 pos = cand.get("pos")
@@ -3169,7 +3448,6 @@ def load_comments_and_harvest_urls_via_click(
                 row_key = text
                 if row_key in processed_rows:
                     continue
-                processed_rows.add(row_key)
 
                 row_url_seq = _extract_url_seq(prefix_words)
                 if (
@@ -3180,11 +3458,20 @@ def load_comments_and_harvest_urls_via_click(
                     # 이미 확보해둔 순번 구간 — 클릭/캐시 조회 없이 건너뛴다
                     # (2026-07-09 사용자 요청, "이어서 추출" 시 사용자가
                     # 스크롤한 위치가 정확히 새 구간 시작점이 아니어도 됨).
+                    processed_rows.add(row_key)
                     skipped_before_resume += 1
                     skipped_this_call += 1
                     continue
 
                 url: Optional[str] = None
+                # 이 행이 실제로 새 URL로 이어졌을 때만(중복 아닐 때만)
+                # cache_hits/clicked_new를 늘리기 위해, 어느 방식으로
+                # 풀렸는지만 기록해두고 카운트는 dedup 통과 후로 미룬다
+                # (2026-07-13 사용자 지적 — "추출수는 169인데 클릭+캐시가
+                # 185" — 같은 URL을 여러 댓글이 각각 언급하면 그때마다
+                # 해석은 하되 dedup으로 걸러지는데, 예전엔 그 해석 시점에
+                # 바로 카운트해서 dedup으로 버려진 것까지 세고 있었다).
+                resolved_via: Optional[str] = None
                 force_click = _must_click_url_text(text)
                 url_id = _extract_url_blog_id(text)
 
@@ -3219,7 +3506,7 @@ def load_comments_and_harvest_urls_via_click(
                             url = cache.build_url(
                                 id_entry, f"clip/{post_id}" if is_clip else post_id
                             )
-                            cache_hits += 1
+                            resolved_via = "cache"
                             # 이슈 62(2026-07-07, 실사용자 검수로 발견) 진단용 —
                             # 캐시 재구성이 실제와 다른 postId를 만들어내는
                             # 사례가 있었는데, winocr이 서로 다른 두 댓글 행을
@@ -3237,61 +3524,77 @@ def load_comments_and_harvest_urls_via_click(
                     if bh:
                         from kakaotalk_rpa.console import trace
 
+                        click_timeout = (
+                            max(link_click_timeout, _SHORT_URL_CLICK_TIMEOUT_SEC)
+                            if force_click
+                            else link_click_timeout
+                        )
                         trace(
                             f"신규 ID 링크 클릭 시도 (ID={url_id!r})"
                             + (f" text={text!r}" if not url_id else "")
+                            + (f" timeout={click_timeout:.0f}s" if force_click else "")
                         )
                         t_click = time.monotonic()
-                        resolved = click_link_and_resolve_url(
-                            pos, bh, click_fn=click_at, timeout=link_click_timeout
-                        )
+                        for attempt in range(2 if force_click else 1):
+                            if attempt:
+                                trace("단축 URL 클릭 재시도 (이전 시도 타임아웃/실패)")
+                                time.sleep(0.4)
+                            resolved = click_link_and_resolve_url(
+                                pos,
+                                bh,
+                                click_fn=click_at,
+                                timeout=click_timeout,
+                                expect_transient_redirect=force_click,
+                            )
+                            if resolved:
+                                break
                         click_elapsed = time.monotonic() - t_click
+                        click_time += click_elapsed
                         trace(
                             f"신규 ID 링크 클릭 결과 resolved={resolved!r} "
                             f"({click_elapsed:.1f}s 소요)"
                         )
+                        t_refocus = time.monotonic()
                         refocus_kakao()
+                        refocus_time += time.monotonic() - t_refocus
                         if resolved:
                             if not resolved.startswith("http"):
                                 resolved = "https://" + resolved.lstrip("/")
-                            # 같은 글이라도 blog.naver.com/m.blog.naver.com,
-                            # ?photoView=0 같은 쿼리스트링 유무로 다르게 찍힐
-                            # 수 있어 항상 같은 표준 모바일 주소로 정규화한다
-                            # (2026-07-07 사용자 요청).
-                            resolved = normalize_blog_url(resolved)
-                            url = resolved
-                            clicked_new += 1
-                            cache.remember(resolved, ocr_id=url_id)
+                            url = normalize_harvested_url(resolved)
+                            vid = clip_video_identity_key(url)
+                            if vid:
+                                clip_history.append(url)
+                                richer = choose_history_url(
+                                    clip_history, seed_media_id=vid
+                                )
+                                if richer:
+                                    url = richer
+                                if vid in video_by_key:
+                                    url = prefer_richer_clip_url(video_by_key[vid], url)
+                            resolved_via = "click"
+                            cache.remember(url, ocr_id=url_id)
 
                 if not url:
                     continue
-                # 클릭으로 확인한 주소(특히 recId={...} 같은 긴 JSON 파라미터가
-                # 붙은 clip.naver.com URL)를 브라우저 주소창에서 UIA로 읽을 때
-                # 중간에 뜬금없는 공백이 끼어드는 경우가 있다(2026-07-07
-                # 실사용자 지적 — 예: `%7B "targetProfileId`, 원래는
-                # `%7B"targetProfileId`). URL에는 원래 공백이 있을 수 없으니
-                # (있으면 반드시 %20으로 인코딩돼야 함) 안전하게 전부 제거한다.
-                url = re.sub(r"\s+", "", url)
-                # 같은 이유로 recId 안의 큰따옴표(")도 주소창이 디코딩해서
-                # 그대로 보여준 것일 뿐, URL 문법상 원래 있을 수 없는 문자다
-                # (반드시 %22로 인코딩돼야 함) — 사용자 제보(2026-07-08):
-                # `recId=%7B"targetProfileId"...` → `recId=%7B%22targetProfileId%22...`
-                # 로 다시 인코딩해야 다른 프로그램에서 정상적인 URL로 취급한다.
-                url = url.replace('"', "%22")
-                key = url.lower()
-                if key in seen:
-                    continue
-                seen.add(key)
-                ordered.append(url)
-                added += 1
-                if row_url_seq is not None:
-                    url_seqs[key] = row_url_seq
+                processed_rows.add(row_key)
+                if add_url_with_clip_dedup(ordered, video_by_key, seen, url):
+                    added += 1
+                    if resolved_via == "cache":
+                        cache_hits += 1
+                    elif resolved_via == "click":
+                        clicked_new += 1
 
+        t_ocr_ko = time.monotonic()
         all_seqs_seen.update(ocr_seqs_in_view())
+        ocr_ko_time += time.monotonic() - t_ocr_ko
         elapsed = time.monotonic() - t0
         if elapsed > 0.5 or skipped_this_call:
+            other_time = elapsed - ocr_en_time - ocr_ko_time - click_time - refocus_time
             trace(
-                f"harvest_links_in_view 완료 — {elapsed:.1f}s 소요, 신규 {added}개"
+                f"harvest_links_in_view 완료 — {elapsed:.1f}s 소요"
+                f"(OCR_en={ocr_en_time:.1f}s OCR_ko={ocr_ko_time:.1f}s "
+                f"클릭={click_time:.1f}s 재포커스={refocus_time:.1f}s "
+                f"기타={other_time:.1f}s), 신규 {added}개"
                 + (
                     f", 이어서추출 스킵 {skipped_this_call}개(누적 {skipped_before_resume}개)"
                     if skipped_this_call
@@ -3348,11 +3651,25 @@ def load_comments_and_harvest_urls_via_click(
 
         t_batch = time.monotonic()
         harvest_links_in_view()
-        prev_seq_count = len(all_seqs_seen)
+        prev_seq_count = _progress_count()
 
         def try_fraction(y_fraction: float, miss_limit: int) -> bool:
             nonlocal prev_seq_count
-            center = _vote_comment_scroll_center(pid, y_fraction=y_fraction)
+            # _vote_comment_scroll_center는 패널을 매번 새로 찾느라(OCR 포함)
+            # 약 2.5초가 걸린다(2026-11-15 실측) — 이미 찾아둔 패널 hwnd가
+            # 살아 있으면 그 창의 위치·크기로 같은 지점을 바로 계산한다.
+            center = None
+            cached_hwnd = _resolve_panel_hwnd()
+            if cached_hwnd:
+                try:
+                    import win32gui
+
+                    pl, pt, pr, pb = win32gui.GetWindowRect(cached_hwnd)
+                    center = (pl + (pr - pl) * 0.5, pt + (pb - pt) * y_fraction)
+                except Exception:
+                    center = None
+            if not center:
+                center = _vote_comment_scroll_center(pid, y_fraction=y_fraction)
             if not center:
                 trace(f"스크롤 지점 없음(y_fraction={y_fraction}) → 건너뜀")
                 return False
@@ -3364,7 +3681,7 @@ def load_comments_and_harvest_urls_via_click(
                 time.sleep(scroll_pause_sec)
                 harvest_links_in_view()
                 # 새 순번이 하나도 안 늘면(=더 내려도 새 내용이 없으면) 일찍 멈춘다.
-                if len(all_seqs_seen) == prev_seq_count:
+                if _progress_count() == prev_seq_count:
                     no_new_seq_rounds += 1
                     if no_new_seq_rounds >= miss_limit:
                         trace(
@@ -3375,7 +3692,7 @@ def load_comments_and_harvest_urls_via_click(
                 else:
                     moved = True
                     no_new_seq_rounds = 0
-                    prev_seq_count = len(all_seqs_seen)
+                    prev_seq_count = _progress_count()
             return moved
 
         nonlocal last_good_fraction, full_search_done
@@ -3386,6 +3703,12 @@ def load_comments_and_harvest_urls_via_click(
                 f"(총 {time.monotonic() - t_batch:.1f}s)"
             )
             return
+
+        # 클립보드 경로에서 이 비율로 이미 새 댓글을 읽어왔다면 스크롤 지점은
+        # 검증된 것이고, 읽은 내용도 정확하다 — "새 댓글 없음"은 끝에 닿았다는
+        # 뜻이므로 다른 비율을 돌아가며 다시 확인하지 않는다(약 15초 절약).
+        if clipboard_rows and last_good_fraction is not None:
+            full_search_done = True
 
         if not full_search_done:
             for y_fraction in _SCROLL_Y_FRACTIONS:
@@ -3479,6 +3802,12 @@ def load_comments_and_harvest_urls_via_click(
                     # 버틴다 — 46→6까지만 클릭되고 한 번 더 클릭됐어야 하는
                     # 사례가 실측 확인됨(2026-07-06 사용자 지적).
                     miss_limit = 7 if (last_known_count or 0) > 0 else 4
+                    # 버튼에 적힌 남은 수가 20 이하였다면(한 번 클릭에 20개씩
+                    # 불러옴 — 111→91→…→11 실측) 그 직후 클릭으로 전부 불러와
+                    # 버튼이 사라지는 게 정상이다. 이때까지 7번(약 40초)을
+                    # 버티는 건 낭비라 3번만 확인한다(2026-11-15 실측).
+                    if 0 < (last_known_count or 0) <= 20:
+                        miss_limit = 3
                     if miss >= miss_limit:
                         seqs_now = ocr_seqs_in_view()
                         if seqs_now:
@@ -3531,6 +3860,13 @@ def load_comments_and_harvest_urls_via_click(
                 # 네트워크 상황에 따라 로딩이 늦을 수 있어 대기 시간을 늘렸다
                 # (0.3초 → 0.6초, 사용자 요청 2026-07-07).
                 time.sleep(pause_sec)
+                # 클릭 직후 네트워크 오류 알림이 뜰 수 있다(2026-07-13
+                # 사용자 재현 — "클릭할 때 응답이 지연되면 이런 팝업이
+                # 뜬다"). 예전엔 다음 스캔에서 버튼을 못 찾아야만(한 스텝
+                # 늦게) 감지했는데, 클릭 직후 바로 확인하면 그만큼 빨리
+                # 잡아 불필요한 재시도 스텝을 줄인다.
+                if root.hwnd:
+                    _dismiss_network_error_win(pid, root.hwnd)
                 seqs_now = ocr_seqs_in_view()
                 if seqs_now:
                     cur_min = min(seqs_now)
@@ -3605,7 +3941,7 @@ def load_comments_and_harvest_urls_via_click(
                 f"훑기 {pass_i + 1}회차 — URL {len(ordered)}개 누적, "
                 f"순번 {len(all_seqs_seen)}개 확인, 클릭(캐시 {cache_hits}/신규 {clicked_new})"
             )
-            if len(ordered) == prev_url_count and len(all_seqs_seen) == prev_seq_total:
+            if len(ordered) == prev_url_count and _progress_count() == prev_seq_total:
                 stable_passes += 1
                 if stable_passes >= 2:
                     trace("더 이상 새 URL·순번 없음 → 수집 종료")
@@ -3613,7 +3949,7 @@ def load_comments_and_harvest_urls_via_click(
             else:
                 stable_passes = 0
                 prev_url_count = len(ordered)
-                prev_seq_total = len(all_seqs_seen)
+                prev_seq_total = _progress_count()
 
         if all_seqs_seen:
             min_seq = min(all_seqs_seen)
@@ -3639,10 +3975,10 @@ def load_comments_and_harvest_urls_via_click(
         "prev_comment_clicks": clicks,
         "min_seq_seen": min_seq,
         "urls": ordered,
-        "url_seqs": url_seqs,
         "url_count": len(ordered),
         "cache_hits": cache_hits,
         "clicked_new": clicked_new,
+        "clipboard_rows": clipboard_rows,
         "skipped_before_resume": skipped_before_resume,
         "seq_range": [min(all_seqs_seen), max(all_seqs_seen)] if all_seqs_seen else None,
         "seq_gaps": seq_gaps,
@@ -3654,9 +3990,9 @@ def _read_link_url(element: Any) -> str:
 
 
 URL_DOMAIN_PAT = re.compile(
-    r"(?:https?://|www\.)[^\s<>\"')\]]+"
+    r"(?:https?://|www\.)[^\s<>]+"
     r"|(?:https?://)?(?:[\w.-]+\.)?(?:naver\.com|naver\.me|tistory\.com|blog\.me|"
-    r"clip\.naver\.com|blog\.naver\.com)[^\s\])<>\"']*",
+    r"clip\.naver\.com|blog\.naver\.com)[^\s<>]*",
     re.I,
 )
 
@@ -4156,7 +4492,6 @@ def harvest_urls_from_current_screen(
         pid, skip_prep=True, resume_from_seq=resume_from_seq
     )
     urls = list(load_info.get("urls") or [])
-    url_seqs = dict(load_info.get("url_seqs") or {})
     log.entries = list(load_info.get("steps") or [])
     log.add(
         "수동모드_URL_수집",
@@ -4175,9 +4510,10 @@ def harvest_urls_from_current_screen(
                 "vote_title": vote_title,
                 "url_count": len(urls),
                 "urls": urls,
-                "url_seqs": url_seqs,
                 "prev_comment_clicks": load_info.get("prev_comment_clicks", 0),
                 "min_seq_seen": load_info.get("min_seq_seen"),
+                "cache_hits": load_info.get("cache_hits", 0),
+                "clicked_new": load_info.get("clicked_new", 0),
             }
         ],
         "url_count": len(urls),
@@ -4186,6 +4522,89 @@ def harvest_urls_from_current_screen(
         "votes_requested": 1,
         "votes_succeeded": 1 if urls else 0,
     }
+
+
+def _list_votes_until(
+    pid: int,
+    patterns: Sequence[str],
+    accept: Any,
+    *,
+    max_scrolls: int = 3,
+) -> List[tuple[Any, str, float]]:
+    """
+    투표 목록을 읽되, accept(cards)가 참이 될 때까지 목록을 아래로 조금씩
+    스크롤하며 다시 읽는다. 내일 투표가 이미 올라온 밤 시간에는 오늘 투표가
+    "종료된 투표" 아래로 밀려 첫 화면에 안 보인다(2026-11-15 실측).
+    끝까지 못 찾으면 마지막으로 읽은 목록을 그대로 돌려준다.
+    """
+    cards = list_talkboard_votes(pid, title_patterns=patterns)
+    for _ in range(max_scrolls):
+        if accept(cards):
+            break
+        center = _vote_comment_scroll_center(pid, y_fraction=0.5)
+        if not center:
+            break
+        mouse_scroll_at(center[0], center[1], lines=-3, times=1)
+        time.sleep(0.5)
+        cards = list_talkboard_votes(pid, title_patterns=patterns)
+    return cards
+
+
+def _open_vote_detail_from_notice(
+    pid: int,
+    patterns: Sequence[str],
+    target_labels: Sequence[str],
+    log: StepLog,
+) -> Optional[str]:
+    """
+    공지 목록에서 대상 날짜의 투표 제목을 찾아 클릭하고, 열린 상세 화면의
+    날짜가 맞는지 확인한다. 성공하면 날짜 라벨("MM/DD"), 아니면 None
+    (상세가 잘못 열렸으면 뒤로 돌아간 뒤 None).
+    """
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() != "win":
+        return None
+    from kakaotalk_rpa.platform.win.talkboard import (
+        click_detail_back_win,
+        detail_matches_target_date,
+        find_notice_vote_title_pos,
+        vote_detail_open_win,
+    )
+
+    panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+    hwnd = getattr(panel, "hwnd", None) if panel else None
+    if not hwnd:
+        return None
+    found = find_notice_vote_title_pos(hwnd, patterns, target_labels)
+    if not found:
+        log.add("공지에서_투표_진입", False, CHANNEL_AX, "공지 목록에 대상 투표 제목 없음 → 투표 탭 경로")
+        return None
+    text, cx, cy = found
+    # 한 번 클릭으로는 상세가 열리지 않고 더블클릭해야 열린다(2026-11-15 실측).
+    click_at(cx, cy, clicks=2)
+
+    ok = False
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        time.sleep(0.3)
+        panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+        hwnd = getattr(panel, "hwnd", None) or hwnd
+        if detail_matches_target_date(hwnd, target_labels):
+            ok = True
+            break
+    log.add(
+        "공지에서_투표_진입",
+        ok,
+        CHANNEL_MOUSE,
+        f"{text[:50]!r} pos=({cx:.0f},{cy:.0f})"
+        + ("" if ok else " | 상세 날짜 확인 실패 → 투표 탭 경로"),
+    )
+    if ok:
+        return target_labels[0]
+    if vote_detail_open_win(hwnd, pid=pid):
+        click_detail_back_win(hwnd, pid=pid, chat_hwnd=_session_chat_hwnd)
+    return None
 
 
 def extract_vote_urls_for_room(
@@ -4240,7 +4659,33 @@ def extract_vote_urls_for_room(
             "title_patterns 미지정 → 최근 1개",
         )
 
-    board = open_talkboard_vote_tab(pid, room_name)
+    # 투표가 하나뿐인 방은 그 투표 글이 공지 목록에도 올라와 있어, 투표 탭을
+    # 누르고 목록을 다시 읽는 단계 없이 공지에서 바로 상세로 들어갈 수 있다
+    # (2026-11-15 사용자 제안). 못 찾으면 기존 투표 탭 경로로 이어간다.
+    #
+    # 투표가 여러 개인 방(4·5번 방)은 반드시 투표 탭으로 간다. 그런 방을 패턴
+    # 하나로 좁혀 실행하면(투표고유번호 42 등) count·patterns가 1개로 보이지만
+    # room_ids는 방 전체 투표 수만큼 그대로 남아 있어 그걸로 구분한다.
+    target_labels = settings.target_date_labels()
+    if (
+        settings.effective_count() == 1
+        and len(patterns) == 1
+        and len(settings.room_ids or []) <= 1
+        and target_labels
+    ):
+        board = open_talkboard_vote_tab(pid, room_name, click_vote_tab=False)
+        if board.get("status") == "ok" and not board.get("vote_detail_ready"):
+            notice_date = _open_vote_detail_from_notice(pid, patterns, target_labels, log)
+            if notice_date:
+                board = {
+                    **board,
+                    "vote_detail_ready": True,
+                    "vote_detail": {"primary_date": notice_date},
+                }
+            else:
+                board = open_talkboard_vote_tab(pid, room_name, board=board)
+    else:
+        board = open_talkboard_vote_tab(pid, room_name)
     # open_talkboard 가 이미 [단계] 출력함 — 항목만 병합
     log.entries.extend(board.get("steps") or [])
     if board.get("status") != "ok":
@@ -4279,7 +4724,6 @@ def extract_vote_urls_for_room(
         if prior_vote and prior_vote.get("date") not in (None, today):
             prior_vote = None
         prior_urls = list((prior_vote or {}).get("urls") or [])
-        prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
 
         already_covered_deadline = False
         if end_time_str and prior_vote and prior_vote.get("last_extracted_at"):
@@ -4353,9 +4797,20 @@ def extract_vote_urls_for_room(
                 "title_pattern": pat,
                 "url_count": len(urls),
                 "urls": urls,
-                "url_seqs": {**prior_url_seqs, **dict(load_info.get("url_seqs") or {})},
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                # url_count가 이어서 추출 시 이전 회차분까지 누적하므로(위
+                # urls=_merge_urls), 클릭/캐시 통계도 같은 방식으로 누적해야
+                # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13 사용자
+                # 지적).
+                "cache_hits": (
+                    int((prior_vote or {}).get("cache_hits") or 0) if end_time_str else 0
+                )
+                + int(load_info.get("cache_hits") or 0),
+                "clicked_new": (
+                    int((prior_vote or {}).get("clicked_new") or 0) if end_time_str else 0
+                )
+                + int(load_info.get("clicked_new") or 0),
                 "last_extracted_at": _dt.now().isoformat(),
             }
         )
@@ -4381,7 +4836,11 @@ def extract_vote_urls_for_room(
             "vote_detail_ready": True,
         }
 
-    cards = list_talkboard_votes(pid, title_patterns=patterns)
+    cards = _list_votes_until(
+        pid,
+        patterns,
+        lambda c: len(select_vote_cards(c, settings)) >= settings.effective_count(),
+    )
     all_titles = [t for _e, t, _y in cards]
     selected = select_vote_cards(cards, settings)
     selected_titles = [t for _e, t in selected]
@@ -4419,7 +4878,6 @@ def extract_vote_urls_for_room(
         if prior_vote and prior_vote.get("date") not in (None, today):
             prior_vote = None
         prior_urls = list((prior_vote or {}).get("urls") or [])
-        prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
 
         already_covered_deadline = False
         if end_time_str and prior_vote and prior_vote.get("last_extracted_at"):
@@ -4453,7 +4911,11 @@ def extract_vote_urls_for_room(
             )
             continue
 
-        cards_now = list_talkboard_votes(pid, title_patterns=patterns)
+        cards_now = _list_votes_until(
+            pid,
+            patterns,
+            lambda c, wanted=vote_title: any(t == wanted for _e, t, _y in c),
+        )
         title_el_now = next(
             (e for e, t, _y in cards_now if t == vote_title),
             title_element,
@@ -4510,9 +4972,20 @@ def extract_vote_urls_for_room(
                 "title_pattern": pattern,
                 "url_count": len(urls),
                 "urls": urls,
-                "url_seqs": {**prior_url_seqs, **dict(load_info.get("url_seqs") or {})},
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                # url_count가 이어서 추출 시 이전 회차분까지 누적하므로(위
+                # urls=_merge_urls), 클릭/캐시 통계도 같은 방식으로 누적해야
+                # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13 사용자
+                # 지적).
+                "cache_hits": (
+                    int((prior_vote or {}).get("cache_hits") or 0) if end_time_str else 0
+                )
+                + int(load_info.get("cache_hits") or 0),
+                "clicked_new": (
+                    int((prior_vote or {}).get("clicked_new") or 0) if end_time_str else 0
+                )
+                + int(load_info.get("clicked_new") or 0),
                 "last_extracted_at": _dt.now().isoformat(),
             }
         )

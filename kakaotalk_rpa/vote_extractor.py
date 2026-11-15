@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import yaml
 
@@ -18,6 +18,22 @@ from kakaotalk_rpa.room_registry import RoomRecord, VoteSettings
 from kakaotalk_rpa.vote_merge import _find_prior_vote, _is_after_end_time, _merge_urls
 
 
+def _manual_vote_title(room_name: str, pattern: Optional[str]) -> str:
+    """
+    수동 모드 vote_title — patterns가 여러 개인 방인지(multi)와 무관하게
+    pattern이 있으면 항상 포함해 패턴별로 유일하게 만든다.
+
+    예전엔 `multi and pattern`일 때만 패턴을 넣었는데, --roomlist/vote_id로
+    패턴 하나만 골라 좁힌 실행(`_narrow_room_to_pattern`)은 patterns 길이가
+    항상 1이 돼 multi가 항상 False가 된다 — 그러면 어떤 패턴을 골랐든
+    vote_title이 똑같이 "{방이름} (수동)"이 되어, `_find_prior_vote`의
+    vote_title 폴백 매칭이 title_pattern이 다른 이전 저장분과 뒤섞이는
+    사고가 났다(2026-07-13 실사용자 실측 — 41번 패턴 데이터 122개가 42번
+    패턴 실행에 "이미 확보됨"으로 그대로 나타남).
+    """
+    return f"{room_name} - {pattern}" if pattern else f"{room_name} (수동)"
+
+
 @dataclass
 class VoteConfig:
     chat_scroll_rounds: int = 18
@@ -26,9 +42,14 @@ class VoteConfig:
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "VoteConfig":
-        if path is None or not path.exists():
+        try:
+            if path is None or not path.exists():
+                return cls()
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except OSError:
+            # OneDrive 등 클라우드 동기화 폴더 일시적 접근 실패(2026-07-11
+            # 실사용자 실측) — 타이밍 설정일 뿐이라 기본값으로 폴백해도 안전.
             return cls()
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         comments = data.get("comments") or {}
         return cls(
             chat_scroll_rounds=int(comments.get("chat_scroll_rounds", 18)),
@@ -134,6 +155,15 @@ def extract_room(
             f"(이전댓글 {vote.get('prev_comment_clicks', 0)}회, "
             f"min_seq={vote.get('min_seq_seen')})"
         )
+        # 주소 추출 방법 통계(2026-07-13 사용자 요청) — 클릭으로 확인한
+        # 것(clicked_new)과, 이미 클릭으로 검증해둔 blog_id에 이번에 새로
+        # 읽은 글번호만 조합해 클릭 없이 재구성한 것(cache_hits) 두 가지뿐.
+        # 이 두 경로 말고 URL이 만들어지는 제3의 방법은 없다
+        # (`chat_harvest.harvest_links_in_view` 참고).
+        print(
+            f"[vote]   추출방법: 클릭 {vote.get('clicked_new', 0)}개 / "
+            f"캐시(ID+글번호 조합) {vote.get('cache_hits', 0)}개"
+        )
     if data.get("error"):
         print(f"[vote] 오류: {data['error']}")
 
@@ -180,40 +210,92 @@ def extract_all_rooms(
     return results
 
 
-def _room_progress_key(name: str, title_patterns: List[str]) -> tuple[str, tuple[str, ...]]:
+def _room_progress_key(name: str, title_patterns: List[str]) -> str:
     """
-    (방 이름, 투표 패턴) 조합을 재개 판단 키로 쓴다.
+    방 이름을 재개 판단 키로 쓴다.
 
-    rooms.json에는 **같은 방 이름이 title_patterns만 다르게 여러 번** 등록될 수
-    있다(예: "네이버클립..." 방이 참여1/참여2/참여3 패턴으로 4번 등록된 사례를
-    2026-07-06 실측 확인) — 방 이름만으로 완료 여부를 판단하면 같은 방의 다른
-    투표(패턴)를 실수로 건너뛰게 된다. 완전히 동일한 (이름+패턴) 중복 등록은
-    의도적으로 같은 결과로 취급해 건너뛴다.
+    예전엔 (방 이름, title_patterns) 조합으로 키를 잡았다 — 그땐 rooms.json에
+    같은 방 이름이 title_patterns만 다르게 여러 번 등록되던 시절이라 방
+    이름만으로는 완료 여부를 구분할 수 없었다. 지금 rooms.json은 방 하나당
+    하나의 항목에 title_patterns를 여러 개 담는 구조로 정리됐는데, 이 옛
+    키 방식이 그대로 남아있던 탓에 **자동 모드(방 전체 patterns)와 수동
+    모드(패턴 하나만 좁힘)가 같은 방인데 서로 다른 키를 써서** 서로의 오늘
+    진행분을 못 찾고 처음부터 다시 시작하는 사고가 반복됐다(2026-07-10
+    이슈 125, 2026-07-11 재발 — "네이버클립..." 방 참여2* 패턴). 어느
+    패턴인지는 room["votes"][i]["title_pattern"] 단위로 `_find_prior_vote`가
+    이미 정확히 구분하므로, 방 단위 키는 이름만으로 충분하다. title_patterns
+    인자는 호출부를 덜 건드리기 위해 시그니처만 유지하고 더 이상 키에 쓰지 않는다.
     """
-    return name, tuple(sorted(title_patterns or ()))
+    del title_patterns
+    return name
 
 
-def load_prior_room_results(
-    output_path: Optional[Path],
-) -> dict[tuple[str, tuple[str, ...]], dict]:
+def _merge_duplicate_room_dicts(rooms_raw: List[dict]) -> Dict[str, dict]:
     """
-    이전 실행에서 저장된 결과 파일을 읽어 (방 이름, 투표 패턴) → 결과(dict)
-    매핑을 만든다. 파일이 없거나 읽기 실패하면 빈 dict (처음부터 시작).
+    저장 파일의 rooms[] 중 같은 이름이 여러 항목으로 쪼개져 있으면 하나로 합친다.
+
+    위 키 변경 이전에 이미 쪼개져 저장된 데이터(같은 방이 patterns 조합만
+    다른 여러 rooms[] 항목으로 나뉜 상태)를 여기서 흡수한다 — 그러지 않으면
+    이름만으로 찾을 때 어느 항목이 "그 방의 데이터"인지 하나만 골라야 해서
+    다른 항목에 있던 패턴의 진행분을 잃어버린다. title_pattern이 같은 vote가
+    여러 항목에 겹쳐 있으면 url_count가 더 큰(더 완전한) 쪽만 남긴다.
     """
-    if not output_path or not output_path.exists():
-        return {}
-    try:
-        data = json.loads(output_path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    out: dict[tuple[str, tuple[str, ...]], dict] = {}
-    for room in data.get("rooms") or []:
+    buckets: Dict[str, dict] = {}
+    for room in rooms_raw:
         name = room.get("name")
         if not name:
             continue
-        key = _room_progress_key(name, room.get("title_patterns") or [])
-        out[key] = room
+        bucket = buckets.setdefault(
+            name,
+            {"status": "error", "method": "none", "votes_by_pattern": {}, "patterns_seen": []},
+        )
+        if room.get("status") == "ok":
+            bucket["status"] = "ok"
+            bucket["method"] = room.get("method") or bucket["method"]
+        for pattern in room.get("title_patterns") or []:
+            if pattern not in bucket["patterns_seen"]:
+                bucket["patterns_seen"].append(pattern)
+        for vote in room.get("votes") or []:
+            vkey = vote.get("title_pattern")
+            existing = bucket["votes_by_pattern"].get(vkey)
+            if existing is None or int(vote.get("url_count") or 0) > int(
+                existing.get("url_count") or 0
+            ):
+                bucket["votes_by_pattern"][vkey] = vote
+
+    out: Dict[str, dict] = {}
+    for name, bucket in buckets.items():
+        votes = list(bucket["votes_by_pattern"].values())
+        out[name] = {
+            "name": name,
+            "status": bucket["status"],
+            "method": bucket["method"],
+            "url_count": sum(int(v.get("url_count") or 0) for v in votes),
+            "votes": votes,
+            "title_patterns": bucket["patterns_seen"],
+        }
     return out
+
+
+def load_prior_room_results(output_path: Optional[Path]) -> Dict[str, dict]:
+    """
+    이전 실행에서 저장된 결과 파일을 읽어 방 이름 → 결과(dict) 매핑을 만든다.
+    파일이 없거나 읽기 실패하면 빈 dict (처음부터 시작).
+    """
+    # exists()도 read_text와 함께 보호한다(2026-07-11 실사용자 실측 —
+    # OneDrive 등 클라우드 동기화 폴더 일시적 접근 실패로 다른 설정
+    # 파일들에서도 같은 OSError 확인). 실패하면 "파일 없음"과 동일하게
+    # 빈 dict로 폴백 — 이번 실행이 모든 방을 새로 하는 것뿐, 이후 저장은
+    # _merge_with_prior_rooms가 실제 파일 내용과 다시 병합하므로 안전하다.
+    if not output_path:
+        return {}
+    try:
+        if not output_path.exists():
+            return {}
+        data = json.loads(output_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return _merge_duplicate_room_dicts(data.get("rooms") or [])
 
 
 def _room_is_done(prior: Optional[dict], *, today: Optional[str] = None) -> bool:
@@ -317,7 +399,7 @@ def extract_all_rooms_resumable(
         # (수동 모드 `extract_all_rooms_manual`과 동일한 구조).
         if not room.votes.end_times and _room_is_done(prior, today=today):
             print(
-                f"\n=== {room.name} (patterns={list(key[1])}) === "
+                f"\n=== {room.name} (patterns={list(room.votes.title_patterns)}) === "
                 f"[스킵 — 이미 완료됨, URL {prior.get('url_count')}개]"
             )
             results.append(RoomExtractResult.from_dict(prior))
@@ -332,7 +414,7 @@ def extract_all_rooms_resumable(
         # 아직이면 False라 기존처럼 채팅창을 열어 이어서 추출한다.
         if room.votes.end_times and _room_fully_covered_for_today(room, prior, today=today):
             print(
-                f"\n=== {room.name} (patterns={list(key[1])}) === "
+                f"\n=== {room.name} (patterns={list(room.votes.title_patterns)}) === "
                 f"[스킵 — 채팅창 열기 전에 이미 완료 확인됨, URL {prior.get('url_count')}개]"
             )
             results.append(RoomExtractResult.from_dict(prior))
@@ -449,7 +531,7 @@ def extract_all_rooms_manual(
         # 아래 패턴별 루프에서 개별적으로 처리한다.
         if not settings.end_times and _room_is_done(prior, today=today):
             print(
-                f"\n=== {room.name} (patterns={list(key[1])}) === "
+                f"\n=== {room.name} (patterns={list(room.votes.title_patterns)}) === "
                 f"[스킵 — 이미 완료됨, URL {prior.get('url_count')}개]"
             )
             results.append(RoomExtractResult.from_dict(prior))
@@ -480,7 +562,7 @@ def extract_all_rooms_manual(
         last_window_title = None
 
         for idx, pattern in enumerate(patterns, start=1):
-            vote_title = f"{room.name} - {pattern}" if (multi and pattern) else f"{room.name} (수동)"
+            vote_title = _manual_vote_title(room.name, pattern)
             end_time_str = end_times[idx - 1] if idx - 1 < len(end_times) else None
             prior_vote = _find_prior_vote(prior_votes, pattern=pattern, vote_title=vote_title)
 
@@ -503,7 +585,6 @@ def extract_all_rooms_manual(
                 prior_vote = None
 
             prior_urls = list((prior_vote or {}).get("urls") or [])
-            prior_url_seqs = dict((prior_vote or {}).get("url_seqs") or {})
 
             # "투표완료"는 지금 시각이 종료시간을 지났는지가 아니라, **마지막
             # 추출이 끝난 시각**이 종료시간을 지났는지로 판단한다(2026-07-09
@@ -638,13 +719,16 @@ def extract_all_rooms_manual(
                 added = len(combined) - len(prior_urls)
                 vote["urls"] = combined
                 vote["url_count"] = len(combined)
-                # url순번(카톡 댓글에 실제로 보이는 순번, 2026-07-09
-                # 사용자 요청)도 URL과 함께 이어붙인다 — 새로 읽은 값이
-                # 이전 값보다 우선한다(재추출 시 더 정확할 수 있음).
-                vote["url_seqs"] = {
-                    **prior_url_seqs,
-                    **dict(vote.get("url_seqs") or {}),
-                }
+                # url_count가 이어서 추출 시 이전 회차분까지 누적하므로
+                # (위 combined), 클릭/캐시 통계도 같은 방식으로 누적해야
+                # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13
+                # 사용자 지적 — 이번 회차분만 남기면 합계가 어긋남).
+                vote["cache_hits"] = (
+                    int((prior_vote or {}).get("cache_hits") or 0) if end_time_str else 0
+                ) + int(vote.get("cache_hits") or 0)
+                vote["clicked_new"] = (
+                    int((prior_vote or {}).get("clicked_new") or 0) if end_time_str else 0
+                ) + int(vote.get("clicked_new") or 0)
                 # 이번 추출이 "끝난" 시각을 기록해둔다 — 다음 실행에서 위
                 # "투표완료" 판단이 지금 시각이 아니라 이 시각 기준 마감
                 # 여부를 보게 하기 위함(2026-07-09 사용자 요청).
@@ -657,6 +741,10 @@ def extract_all_rooms_manual(
                     )
                 else:
                     print(f"[vote]   URL {len(combined)}개")
+                print(
+                    f"[vote]   추출방법(누적): 클릭 {vote['clicked_new']}개 / "
+                    f"캐시(ID+글번호 조합) {vote['cache_hits']}개"
+                )
                 merged_votes.append(vote)
                 total_url_count += len(combined)
             if data.get("error"):

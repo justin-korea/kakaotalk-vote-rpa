@@ -38,3 +38,8 @@ win_layout.json
 build/
 dist/
 *.spec
+!KakaoVoteExtractor.spec
+!KakaoVoteExtractor.spec
+!KakaoVoteExtractor.spec
+!KakaoVoteExtractor.spec
+!KakaoVoteExtractor.spec

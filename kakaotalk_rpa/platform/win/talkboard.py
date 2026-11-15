@@ -55,8 +55,10 @@ _VOTE_LIST_MARKERS = (
 # 슬래시 전용으로 남아 있어 "7월 7일" 방은 카드는 찾아도 날짜 검증
 # (`detail_matches_target_date`)이 항상 실패하는 갭이 있었다). 두 표기
 # 모두 인정 — 그룹 1·2는 슬래시 형태, 3·4는 한글 표기 형태.
+# 한글 표기는 끝의 "일"을 요구하지 않는다 — OCR이 "11월15일"을 "11월15읟"으로
+# 읽어 상세 화면 날짜 검증이 매번 실패한 사례가 있다(2026-11-15 실측).
 _VOTE_DATE_IN_TITLE = re.compile(
-    r"(\d{1,2})\s*/\s*(\d{1,2})|(\d{1,2})\s*월\s*(\d{1,2})\s*일"
+    r"(\d{1,2})\s*/\s*(\d{1,2})|(\d{1,2})\s*월\s*(\d{1,2})(?!\d)"
 )
 
 
@@ -76,7 +78,10 @@ _NETWORK_ERROR_MARKERS = (
     "잠시 후 다시",
 )
 # 목록 행 구분 (사용자 실측): 댓글 수 → 공지, 참여상태 → 투표
-_COMMENT_COUNT_RE = re.compile(r"댓글\s*\d+|\d+\s*댓글")
+# OCR이 "댓글"을 "덧글"·"닷글"·"댔글"로 읽는 일이 흔하다(ocr.COMMENT_WORD_VARIANTS)
+# — "댓글"만 인정하면 공지 목록인데도 댓글 수 표시를 하나도 못 세어 공지로
+# 판별하지 못한다(2026-11-15 실측: 4·5번 방이 톡게시판 진입 직후 실패).
+_COMMENT_COUNT_RE = re.compile(r"(?:댓글|덧글|닷글|댔글)\s*\d+|\d+\s*(?:댓글|덧글|닷글|댔글)")
 _VOTE_PARTICIPATION_MARKERS = (
     "참여완료",
     "참여 미완료",
@@ -621,7 +626,10 @@ def is_vote_list_title(text: str, title_patterns: Sequence[str] = ()) -> bool:
         return False
     if not _VOTE_TITLE_DATE_RE.search(text):
         return False
-    if "공감" not in text and "투표" not in text:
+    # 패턴이 지정된 방은 아래 패턴 매칭이 곧 제목 판별이다 — "공감"/"투표"
+    # 글자까지 요구하면 "11월15일 블로그 포스팅 …"처럼 두 단어가 없는 제목은
+    # 패턴("블로그 포스팅")이 정확히 맞아도 전부 탈락한다(2026-11-15 실측).
+    if not title_patterns and "공감" not in text and "투표" not in text:
         return False
     if title_patterns:
         if not any(
@@ -796,6 +804,60 @@ def list_talkboard_vote_cards_win(
     for title, cx, cy in sorted(by_title.values(), key=lambda v: v[2]):
         cards.append(((cx, cy), title, cy))
     return cards
+
+
+def pick_notice_vote_title(
+    rows: Sequence[tuple[str, float, float]],
+    title_patterns: Sequence[str],
+    target_labels: Sequence[str],
+) -> Optional[tuple[str, float, float]]:
+    """
+    공지 목록의 (텍스트, x, y) 줄 중에서 "대상 날짜 + 패턴"이 맞는 투표 제목.
+
+    투표가 하나뿐인 방은 그 투표 글이 공지 목록에도 그대로 올라오므로 투표
+    탭을 거치지 않고 여기서 바로 상세로 들어갈 수 있다(2026-11-15 사용자
+    제안). 날짜와 패턴이 둘 다 맞는 줄이 정확히 하나일 때만 돌려준다 —
+    하나도 없거나 여러 개면 None을 돌려줘 호출부가 기존 투표 탭 경로로 가게
+    한다(좌표 추정 같은 폴백은 여기서 쓰지 않는다).
+    """
+    if not title_patterns or not target_labels:
+        return None
+    matches: list[tuple[str, float, float]] = []
+    for text, cx, cy in rows:
+        if not is_vote_list_title(text, title_patterns):
+            continue
+        m = _VOTE_DATE_IN_TITLE.search(text)
+        if not m:
+            continue
+        if _normalize_mm_dd(*_vote_date_from_match(m)) in target_labels:
+            matches.append((text, cx, cy))
+    return matches[0] if len(matches) == 1 else None
+
+
+def find_notice_vote_title_pos(
+    panel_hwnd: int,
+    title_patterns: Sequence[str],
+    target_labels: Sequence[str],
+) -> Optional[tuple[str, float, float]]:
+    """공지 목록 화면을 읽어 `pick_notice_vote_title`에 넘긴다."""
+    from kakaotalk_rpa.platform.win.ocr import ocr_words_hwnd
+
+    grouped: list[list] = []
+    for word in sorted(ocr_words_hwnd(panel_hwnd), key=lambda w: w.y):
+        for row in grouped:
+            if abs(row[0].y - word.y) <= 12.0:
+                row.append(word)
+                break
+        else:
+            grouped.append([word])
+    rows: list[tuple[str, float, float]] = []
+    for row in grouped:
+        row.sort(key=lambda w: w.x)
+        text = " ".join(w.text for w in row).strip()
+        cx = (min(w.x for w in row) + max(w.x + w.width for w in row)) / 2.0
+        cy = (min(w.y for w in row) + max(w.y + w.height for w in row)) / 2.0
+        rows.append((text, cx, cy))
+    return pick_notice_vote_title(rows, title_patterns, target_labels)
 
 
 def _vote_list_signal_from_texts(texts: Sequence[str]) -> bool:

@@ -127,6 +127,13 @@ def normalize_blog_url(url: str) -> str:
     return f"https://{FIXED_DOMAIN}/{blog_id}/{post_id}"
 
 
+def sanitize_harvested_url(url: str) -> str:
+    """하위 호환 — normalize_harvested_url 로 위임."""
+    from kakaotalk_rpa.naver_clip_url import normalize_harvested_url
+
+    return normalize_harvested_url(url)
+
+
 class BloggerCache:
     def __init__(self, path: Path = DEFAULT_CACHE_PATH):
         self.path = path

@@ -6,9 +6,9 @@ import re
 from typing import Iterable, List, Set
 from urllib.parse import urlparse
 
-# 흔한 URL 패턴 + www. 도메인
+# 흔한 URL 패턴 — 따옴표(%22/")에서 자르지 않음(2026-09-03 클립 URL 규칙)
 URL_PATTERN = re.compile(
-    r"(?:https?://|www\.)[^\s<>\"')\]]+",
+    r"(?:https?://|www\.)[^\s<>]+",
     re.IGNORECASE,
 )
 

@@ -1,60 +1,132 @@
 {
   "rooms": [
     {
-       "name": "🌿블로그, 클립 1포방🌿",
-      "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today", "end_times": "14:00" }
+      "name": "🌿블로그, 클립 1포방🌿",
+      "votes": {
+        "target_date": "today",
+        "count": 1,
+        "title_patterns": [
+          "공감&투표"
+        ],
+        "end_times": [
+          "14:00"
+        ],
+        "room_ids": [
+          4
+        ]
+      },
+      "seq": 1
     },
     {
       "name": "🔥블로그, 클립, 티스토리🔥 2포 공감 좋아요",
-      "votes": { "count": 1, "title_patterns": ["공감&투표"], "target_date": "today", "end_times": "14:00" }
+      "votes": {
+        "target_date": "today",
+        "count": 1,
+        "title_patterns": [
+          "공감&투표"
+        ],
+        "end_times": [
+          "14:00"
+        ],
+        "room_ids": [
+          5
+        ]
+      },
+      "seq": 2
     },
     {
       "name": "🐳블로그,티스토리 3포방🐬공감,  좋아요",
-      "votes": { "count": 1, "title_patterns": ["참여&투표"], "target_date": "today", "end_times": "14:00" }
+      "votes": {
+        "target_date": "today",
+        "count": 1,
+        "title_patterns": [
+          "참여&투표"
+        ],
+        "end_times": [
+          "14:00"
+        ],
+        "room_ids": [
+          6
+        ]
+      },
+      "seq": 3
     },
     {
       "name": "네이버클립, 블로그, 티스토리  공감&댓글&체류",
       "votes": {
+        "target_date": "today",
         "count": 3,
         "title_patterns": [
-          "참여 1* 공감+2분", "참여 2* 공감+2분", "참여 3* 공감+2분"
+          "참여 1* 공감+2분",
+          "참여 2* 공감+2분",
+          "참여 3* 공감+2분"
         ],
-        "target_date": "today",
-        "end_times": ["15:00", "15:00", "15:00"]
-      }
+        "end_times": [
+          "15:00",
+          "15:00",
+          "15:00"
+        ],
+        "room_ids": [
+          10,
+          11,
+          12
+        ]
+      },
+      "seq": 4
     },
     {
       "name": "💟 공감 좋아요 댓글 네이버 블로그 클립 티스 품앗이",
       "votes": {
+        "target_date": "today",
         "count": 2,
         "title_patterns": [
-          "공감1", "공감2"
+          "공감1",
+          "공감2"
         ],
-        "target_date": "today",
-        "end_times": ["17:00", "17:00"]
-      }
-    },
-    {
-      "name": "네이버 클립, 포스팅 하트방",
-      "votes": {
-        "count": 1,
-        "title_patterns": [
-          "하트만 링크는 최대 2개"
+        "end_times": [
+          "17:00",
+          "17:00"
         ],
-        "target_date": "today",
-        "end_times": "21:00"
-      }
+        "room_ids": [
+          2,
+          13
+        ]
+      },
+      "seq": 5
     },
     {
       "name": "네이버 블로그 짧은 저녁타임 공감 1포",
       "votes": {
+        "target_date": "today",
         "count": 1,
         "title_patterns": [
-          "블로그 포스팅, 클립, 티스"
+          "블로그 포스팅"
         ],
+        "end_times": [
+          "21:00"
+        ],
+        "room_ids": [
+          3
+        ]
+      },
+      "seq": 6
+    },
+    {
+      "name": "네이버 클립, 포스팅 하트방 (클립 아이디 있어야함)",
+      "votes": {
         "target_date": "today",
-        "end_times": "21:00"
-      }
+        "count": 1,
+        "title_patterns": [
+          "최대 2개"
+        ],
+        "end_times": [
+          "21:00"
+        ],
+        "room_ids": [
+          9
+        ]
+      },
+      "seq": 7
     }
   ]
 }

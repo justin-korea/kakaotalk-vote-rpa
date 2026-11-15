@@ -12,6 +12,12 @@ from typing import List, Optional
 
 DEFAULT_REGISTRY = Path("rooms.json")
 _VOTE_MM_DD = re.compile(r"^(\d{1,2})\s*/\s*(\d{1,2})$")
+
+
+class RoomRegistryLoadError(RuntimeError):
+    """서버에서 방 목록을 받지 못했고 로컬 rooms.json 캐시도 없을 때."""
+
+
 _TARGET_TODAY = frozenset({"today", "오늘", "today()"})
 
 
@@ -55,6 +61,11 @@ class VoteSettings:
       이어붙인다 — 종료시간이 지난 뒤 추출을 완료하면 그때부터 "투표완료"로
       기록하고 그 다음부터는 건너뛴다. 비워두면(기존 방식) 기존과 동일하게
       한 번 성공하면 바로 완료로 취급한다.
+    - room_ids (공감누락찾기 Naverblog API 연동, 2026-07-10 사용자 요청):
+      title_patterns와 같은 순서로, 각 투표 패턴이 대응하는 외부 API의
+      room_id. 패턴이 없는 방은 원소 1개짜리로 취급. 값이 있는 패턴만
+      추출 완료 후 그 room_id로 URL 목록을 API에 동기화한다(비어 있으면
+      해당 패턴은 동기화하지 않음).
     """
 
     count: int = 1
@@ -63,6 +74,12 @@ class VoteSettings:
     target_date: Optional[str] = None
     list_anchor_date: Optional[str] = None
     end_times: List[str] = field(default_factory=list)
+    room_ids: List[int] = field(default_factory=list)
+
+    def room_id_for_index(self, idx: int) -> Optional[int]:
+        if 0 <= idx < len(self.room_ids):
+            return self.room_ids[idx] or None
+        return None
 
     def effective_count(self) -> int:
         if not self.title_patterns:
@@ -111,6 +128,8 @@ class VoteSettings:
             out["list_anchor_date"] = self.list_anchor_date
         if self.end_times:
             out["end_times"] = list(self.end_times)
+        if self.room_ids:
+            out["room_ids"] = list(self.room_ids)
         return out
 
     @classmethod
@@ -129,6 +148,12 @@ class VoteSettings:
         if isinstance(end_times, str):
             end_times = [end_times] if end_times.strip() else []
         end_times = [str(t).strip() for t in end_times if str(t).strip()]
+        room_ids = data.get("room_ids")
+        if room_ids is None:
+            room_ids = []
+        elif isinstance(room_ids, (int, str)):
+            room_ids = [room_ids]
+        room_ids = [int(r) for r in room_ids if str(r).strip()]
         if target_date:
             target_date = str(target_date).strip() or None
         if list_anchor_date:
@@ -142,6 +167,7 @@ class VoteSettings:
             target_date=target_date,
             list_anchor_date=list_anchor_date,
             end_times=end_times,
+            room_ids=room_ids,
         )
 
 
@@ -154,12 +180,15 @@ class RoomRecord:
     method: Optional[str] = None
     last_found_at: Optional[str] = None
     chat_id: Optional[str] = None
+    seq: Optional[int] = None
 
     def to_dict(self) -> dict:
         out: dict = {
             "name": self.name,
             "votes": self.votes.to_dict(),
         }
+        if self.seq is not None:
+            out["seq"] = self.seq
         if self.verified:
             out["verified"] = True
         if self.matched_label:
@@ -174,6 +203,7 @@ class RoomRecord:
 
     @classmethod
     def from_dict(cls, data: dict) -> "RoomRecord":
+        seq = data.get("seq")
         return cls(
             name=data["name"],
             votes=VoteSettings.from_dict(data.get("votes")),
@@ -182,7 +212,73 @@ class RoomRecord:
             method=data.get("method"),
             last_found_at=data.get("last_found_at") or data.get("last_opened_at"),
             chat_id=data.get("chat_id"),
+            seq=int(seq) if seq is not None else None,
         )
+
+
+def _group_api_rooms(rows: List[dict]) -> dict:
+    """
+    서버 `get_chat_rooms` 응답(행 하나 = 방 하나의 투표 패턴 하나, 예:
+    room_id 10/11/12가 같은 카카오톡 방의 패턴 1/2/3)을 `rooms.json`과 같은
+    구조로 묶는다. `kakao_room_name`이 같은 행들을 하나의 방으로 모아
+    title_patterns/end_times/room_ids를 순서대로 쌓는다.
+
+    end_times는 모든 패턴에 값이 있을 때만 싣는다 — 일부만 비어 있으면
+    `VoteSettings.from_dict`가 빈 문자열을 걸러내면서 title_patterns와
+    인덱스가 어긋나 버리므로(예: 3개 중 2번째만 비면 end_times가 2개로
+    줄어 3번째 패턴의 값으로 오인식됨), 차라리 이 방 전체를 "종료시간
+    없음"으로 두는 쪽이 안전하다.
+
+    `seq`(2026-07-13 사용자 요청 — "--roomlist 순서를 DB room_name/
+    created_at 순서로 보이게, rooms.json에 room_name 가나다순 seq를 넣어서
+    사용")는 DB의 내부 라벨(`room_name`, 예: "① 1포방", "④ 2분방①/②/③")을
+    가나다순(=코드포인트 순, ①②③...ⓞ가 자연스럽게 그 순서로 정렬됨)으로
+    매긴 번호다 — 카카오톡 실제 방 이름(`kakao_room_name`)이 아니라 이
+    내부 라벨 기준인 이유는, 관리자가 이미 ①②③...로 방을 원하는 순서로
+    정렬해뒀기 때문(가나다순 자체가 목적이 아니라 그 라벨의 의도된 순서를
+    그대로 따라가는 수단). 패턴이 여러 개(같은 kakao_room_name에 room_id
+    여러 개)인 방은 그중 room_id가 가장 작은 행의 room_name을 대표로 쓴다.
+    """
+    grouped: "dict[str, dict]" = {}
+    for row in rows:
+        kakao_name = str(row.get("kakao_room_name") or "").strip()
+        if not kakao_name:
+            continue  # 서버에 아직 kakao_room_name이 안 채워진 행은 건너뜀
+        bucket = grouped.setdefault(
+            kakao_name,
+            {"title_patterns": [], "end_times": [], "room_ids": [], "sort_room_name": None, "sort_room_id": None},
+        )
+        pattern = row.get("title_pattern")
+        if pattern:
+            bucket["title_patterns"].append(str(pattern))
+        bucket["end_times"].append(str(row.get("end_time") or ""))
+        room_id = row.get("room_id")
+        if room_id is not None and str(room_id).strip():
+            room_id = int(room_id)
+            bucket["room_ids"].append(room_id)
+            if bucket["sort_room_id"] is None or room_id < bucket["sort_room_id"]:
+                bucket["sort_room_id"] = room_id
+                bucket["sort_room_name"] = str(row.get("room_name") or "")
+
+    rooms_out = []
+    for name, bucket in grouped.items():
+        votes: dict = {"target_date": "today"}
+        if bucket["title_patterns"]:
+            votes["count"] = len(bucket["title_patterns"])
+            votes["title_patterns"] = bucket["title_patterns"]
+        if bucket["end_times"] and all(bucket["end_times"]):
+            votes["end_times"] = bucket["end_times"]
+        if bucket["room_ids"]:
+            votes["room_ids"] = bucket["room_ids"]
+        rooms_out.append(
+            {"name": name, "votes": votes, "_sort_room_name": bucket["sort_room_name"] or name}
+        )
+
+    rooms_out.sort(key=lambda r: r["_sort_room_name"])
+    for seq, room in enumerate(rooms_out, start=1):
+        room["seq"] = seq
+        del room["_sort_room_name"]
+    return {"rooms": rooms_out}
 
 
 @dataclass
@@ -199,6 +295,59 @@ class RoomRegistry:
         else:
             rooms = []
         return cls(rooms=rooms)
+
+    @classmethod
+    def load_authorized(cls, path: Path = DEFAULT_REGISTRY) -> "RoomRegistry":
+        """
+        방 목록·투표 설정을 로컬 파일 대신 서버(공감누락찾기 API)에서 계정
+        권한에 따라 받아온다(2026-07-13 사용자 요청). 성공하면 그 결과를
+        `path`에 rooms.json과 같은 구조로 저장해 캐시로 남기고, API 호출이
+        실패하면(네트워크 오류 등 — 실사용자 실측으로 DNS 실패 확인된 바
+        있음) 경고만 남기고 이 캐시 파일로 폴백한다. 캐시조차 없으면 빈
+        레지스트리로 시작한다(추출할 방이 없다는 뜻이라 뒷단에서 자연히
+        안내됨) — API 실패로 스크립트 전체가 죽는 것보다 낫다.
+        """
+        import sys
+
+        import time
+
+        from kakaotalk_rpa.naverblog_api import fetch_authorized_rooms
+
+        api_ok = False
+        last_exc: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                rows = fetch_authorized_rooms()
+                payload = _group_api_rooms(rows)
+                path.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                print(
+                    f"[안내] 방 목록을 서버에서 갱신했습니다 → {path} "
+                    f"({len(payload['rooms'])}개 방)"
+                )
+                api_ok = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(2)
+                    continue
+                print(
+                    f"[경고] 방 목록을 서버에서 받아오지 못했습니다({exc}) — "
+                    f"마지막으로 캐시해둔 목록으로 계속 진행합니다({path}).",
+                    file=sys.stderr,
+                )
+
+        if not api_ok and not path.exists():
+            msg = (
+                f"방 목록을 서버에서 받지 못했고, 로컬 캐시({path})도 없습니다. "
+                "네트워크·config.yaml의 admin_id를 확인한 뒤 다시 실행하세요."
+            )
+            if last_exc is not None:
+                raise RoomRegistryLoadError(msg) from last_exc
+            raise RoomRegistryLoadError(msg)
+        return cls.load(path)
 
     def save(self, path: Path = DEFAULT_REGISTRY) -> None:
         payload = {"rooms": [room.to_dict() for room in self.rooms]}

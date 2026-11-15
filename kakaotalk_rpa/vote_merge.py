@@ -30,17 +30,12 @@ def _is_after_end_time(end_time: str, *, now: Optional[datetime] = None) -> bool
     return now >= end_dt
 
 
+from kakaotalk_rpa.naver_clip_url import merge_url_lists
+
+
 def _merge_urls(prior_urls: List[str], new_urls: List[str]) -> List[str]:
-    """이전에 이미 찾은 URL 뒤에, 이번에 새로 찾은 것 중 중복 아닌 것만 이어붙인다."""
-    seen: set = set()
-    combined: List[str] = []
-    for u in list(prior_urls) + list(new_urls):
-        key = u.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        combined.append(u)
-    return combined
+    """이전 URL + 신규 URL — 클립/숏츠는 seedMediaId 기준 병합."""
+    return merge_url_lists(prior_urls, new_urls)
 
 
 def _find_prior_vote(

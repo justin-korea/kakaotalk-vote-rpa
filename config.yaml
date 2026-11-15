@@ -4,6 +4,13 @@
 app_name: KakaoTalk
 room_name: ""
 
+# 공감누락찾기 서버에서 이 계정 권한만큼의 방 목록을 받아올 때 쓰는
+# admin_author_id(2026-07-13 사용자 요청 — "배포할 때 id를 지정하면 그
+# 아이디 권한에 맞는 room 정보가 보이게"). exe는 하나만 빌드해두고, 배포
+# 대상마다 이 값만 다르게 채운 config.yaml을 같이 주면 된다 — 재빌드
+# 필요 없음. 환경변수 GAM_ADMIN_ID가 설정돼 있으면 그쪽이 우선한다.
+admin_id: "curationj"
+
 comments:
   chat_scroll_rounds: 12
   vote_scroll_rounds: 15
