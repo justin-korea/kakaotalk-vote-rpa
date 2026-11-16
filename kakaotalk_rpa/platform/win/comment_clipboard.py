@@ -16,7 +16,7 @@ from __future__ import annotations
 import ctypes
 import re
 import time
-from typing import Collection, List, Optional
+from typing import Callable, Collection, List, Optional
 
 import win32clipboard
 import win32con
@@ -60,18 +60,46 @@ _LINE_STEP_PX = 15
 _HEADER_SKIP_PX = 57
 
 _CLIP_MARK = "__kakaotalk_rpa_clip_mark__"
-# "45 1 …", "12-1 …", "43.   1 …"(실측) 형태의 맨 앞 순번
-_LEADING_SEQ_RE = re.compile(r"^\s*(\d{1,4})(?:-\d{1,2})?\.?(?=\s|$)")
+# 맨 앞 순번 — 실측 형태: "45 1 …", "12-1 …", "43.   1 …", "3.1노오랑",
+# "10/1. 워니", "38/3 오셋비하나". 순번 뒤에 구분자(-./)와 두 번째 숫자가 붙은
+# 형태를 못 읽으면 댓글은 정상 수집돼도 그 번호가 "누락 구간"으로 잘못
+# 보고된다(2026-11-16 실사용 로그 점검으로 확인). "2024년 …"처럼 숫자 뒤에
+# 바로 글자가 오는 경우는 순번으로 보지 않는다.
+_LEADING_SEQ_RE = re.compile(
+    r"^\s*(\d{1,4})(?:\s*[-./]\s*\d{1,2}\.?(?!\d)|\.?(?=\s|$))"
+)
+
+
+# 닉네임이 먼저 오고 그 뒤에 순번이 오는 방도 있다(2026-11-16 사용자 확인 —
+# 4번 방, 실측 예: "지니 134", "호빵맨 131  체류만", "하밍구에오 133 https://…").
+# 첫 줄에서 URL 앞부분만 보고, 앞뒤가 공백으로 떨어진 첫 숫자를 순번으로 읽는다
+# ("꼼됴2"처럼 닉네임에 붙은 숫자는 순번이 아니다).
+_STANDALONE_INT_RE = re.compile(r"(?<!\S)(\d{1,4})\.?(?!\S)")
+_ATTACHED_TRAILING_INT_RE = re.compile(r"[^\d\s](\d{2,4})$")
+_URL_START_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+
+
+def _seq_after_nickname(text: str) -> Optional[int]:
+    first_line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    m_url = _URL_START_RE.search(first_line)
+    head = first_line[: m_url.start()] if m_url else first_line
+    m = _STANDALONE_INT_RE.search(head)
+    if m:
+        return int(m.group(1))
+    # 닉네임에 순번을 바로 붙여 쓰는 경우(2026-11-16 4번 방 실측: "요이월드208",
+    # "링구215", "쩡지오니220  https://…"). 닉네임 자체에 붙은 한 자리 숫자
+    # ("꼼됴2")와 헷갈리지 않도록 두 자리 이상일 때만 순번으로 본다.
+    m = _ATTACHED_TRAILING_INT_RE.search(head.rstrip())
+    return int(m.group(1)) if m else None
 
 
 def parse_comment(text: str) -> tuple[Optional[int], List[str]]:
-    """복사한 댓글 원문 → (맨 앞 순번 또는 None, URL 목록)."""
+    """복사한 댓글 원문 → (순번 또는 None, URL 목록)."""
     seq: Optional[int] = None
     m = _LEADING_SEQ_RE.match(text or "")
-    if m:
-        n = int(m.group(1))
-        if 1 <= n <= 9999:
-            seq = n
+    n = int(m.group(1)) if m else _seq_after_nickname(text)
+    if n is not None and 1 <= n <= 9999:
+        seq = n
     return seq, extract_urls(text or "")
 
 
@@ -199,6 +227,13 @@ def _is_post_window_at(x: int, y: int) -> bool:
 
 _late_texts: List[str] = []
 
+# 직전 `scan_comments_in_view`에서 "본문은 있는데 복사에 끝내 실패한" 자리가
+# 있었는지. 호출부는 이 값이 참이면 다음 화면을 "이미 읽은 댓글에서 멈추기"
+# 없이 끝까지 훑어야 한다 — 그러지 않으면 실패한 댓글 아래쪽이 이미 읽은
+# 댓글이라 거기서 멈춰 버려, 그 댓글을 다시 볼 기회가 없다(2026-11-16 실사용
+# 결과 대조: 279개 중 172번 댓글 하나가 이렇게 빠진 것으로 추정).
+last_scan_had_copy_failure = False
+
 
 def _select_all_and_copy(menu: tuple[int, int, int, int]) -> Optional[str]:
     """열려 있는 메뉴에서 "전체선택"을 누르고 Ctrl+C. 복사가 안 되면 None."""
@@ -248,11 +283,48 @@ def copy_comment_at(x: int, y: int) -> Optional[str]:
     return _wait_clipboard(_COPY_TIMEOUT) or ""
 
 
+def raise_window(hwnd: int) -> None:
+    """
+    hwnd가 속한 최상위 창을 다른 창들 위로 올린다(포커스는 건드리지 않음).
+
+    SetForegroundWindow 계열은 우리 프로세스가 앞에 있지 않으면 Windows가
+    거부해, 기존 `_force_foreground`로는 가려진 톡게시판이 앞으로 나오지
+    않았다(2026-11-15 실측 — 단축 주소를 브라우저로 푼 뒤 다른 창이 톡게시판을
+    덮어 이후 댓글을 전혀 못 읽음). "항상 위"를 켰다 끄는 방법은 어느
+    프로세스에서든 창 순서를 바꿀 수 있다.
+    """
+    try:
+        root = win32gui.GetAncestor(hwnd, win32con.GA_ROOT) or hwnd
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+        win32gui.SetWindowPos(root, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+        win32gui.SetWindowPos(root, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+    except Exception:
+        pass
+
+
+def _ensure_on_top(panel_hwnd: int, x: int, y: int) -> bool:
+    """
+    패널이 (x, y)에서 다른 창에 가려져 있으면 맨 위로 올린다.
+    반환: 패널의 최상위 창이 지금 맨 앞(포그라운드) 창이면 True.
+    """
+    try:
+        root = win32gui.GetAncestor(panel_hwnd, win32con.GA_ROOT) or panel_hwnd
+        under = win32gui.WindowFromPoint((int(x), int(y)))
+        under_root = win32gui.GetAncestor(under, win32con.GA_ROOT) if under else 0
+        if under_root != root:
+            raise_window(panel_hwnd)
+            time.sleep(0.1)
+        return win32gui.GetForegroundWindow() == root
+    except Exception:
+        return True
+
+
 def scan_comments_in_view(
     panel_hwnd: int,
     *,
     known: Collection[str] = (),
     stop_after_known: int = 2,
+    is_old: Optional[Callable[[str], bool]] = None,
 ) -> List[str]:
     """
     지금 화면에 보이는 댓글들의 원문(위 → 아래 순, 중복 제거).
@@ -261,15 +333,28 @@ def scan_comments_in_view(
     화면 아래쪽에 있다. 이미 읽은 댓글(`known`)이 `stop_after_known`개 연속으로
     나오면 그 위는 전부 읽은 구간이므로 거기서 멈춘다(2026-11-15 실측: 화면이
     안 바뀐 걸 확인하는 데만 매번 7초씩 다시 복사하고 있었음).
+
+    `is_old(text)`가 참인 댓글도 "이미 읽은 댓글"로 친다 — 이어서 추출할 때
+    순번이 이미 받은 구간인 댓글이 연속으로 나오면, 그 화면의 위쪽은 전부 받은
+    구간이라 하나씩 복사해 볼 필요가 없다.
+
+    시작할 때 톡게시판이 다른 창에 가려져 있으면 맨 위로 올린다
+    (`raise_window`). 가려진 채로는 우클릭을 아예 하지 않기 때문에(엉뚱한
+    창을 누르지 않으려는 안전장치) 댓글을 하나도 못 읽는다.
     """
     try:
         left, top, right, bottom = win32gui.GetWindowRect(panel_hwnd)
     except Exception:
         return []
     x = left + int((right - left) * 0.45)
+    # 톡게시판이 맨 앞 창이 아니면 첫 우클릭은 창을 활성화하는 데만 쓰이고
+    # 메뉴가 안 뜰 수 있다(2026-11-15 실측) — 그 경우 같은 자리를 한 번 더 본다.
+    primed = _ensure_on_top(panel_hwnd, x, (top + bottom) // 2)
     saved = _clip_get()
     out: List[str] = []
     seen: set[str] = set()
+    global last_scan_had_copy_failure
+    had_failure = False
     in_comment = False
     known_run = 0
     y = bottom - 6
@@ -281,16 +366,30 @@ def scan_comments_in_view(
                 if late_text not in seen:
                     seen.add(late_text)
                     out.append(late_text)
+            if text == "":
+                # 본문은 있는데 복사가 안 됐다 — 같은 자리에서 두 번 더 해 본다.
+                for _ in range(2):
+                    time.sleep(0.15)
+                    text = copy_comment_at(x, y) or ""
+                    if text:
+                        break
+                if not text:
+                    had_failure = True
             if text is None:
+                if not primed:
+                    primed = True
+                    continue
                 y -= _HEADER_SKIP_PX if in_comment else _PROBE_STEP_PX
                 in_comment = False
                 continue
+            primed = True
             in_comment = True
             first_hit = text not in seen
             if text and first_hit:
                 seen.add(text)
                 out.append(text)
-                known_run = known_run + 1 if text in known else 0
+                old = text in known or bool(is_old and is_old(text))
+                known_run = known_run + 1 if old else 0
                 if known_run >= stop_after_known:
                     break
             # 방금 처음 읽은 본문은 적어도 (줄 수 × 한 줄 높이)만큼 이어지므로 그
@@ -305,5 +404,6 @@ def scan_comments_in_view(
                 out.append(late_text)
     finally:
         _clip_set(saved)
+        last_scan_had_copy_failure = had_failure
     out.reverse()
     return out

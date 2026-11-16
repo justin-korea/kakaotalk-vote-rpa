@@ -6,6 +6,62 @@ from unittest.mock import patch
 from kakaotalk_rpa.platform.win import link_resolver
 
 
+class _Body:
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _ScriptedOpener:
+    def __init__(self, steps):
+        self.steps = list(steps)
+
+    def open(self, request, timeout=None):
+        step = self.steps.pop(0)
+        if isinstance(step, str):
+            return _Body(step)
+        raise step
+
+
+class ResolveRedirectTest(unittest.TestCase):
+    def test_follows_hops_until_final(self):
+        opener = _ScriptedOpener(
+            [
+                link_resolver._Redirect("https://m.site.naver.com/abc"),
+                link_resolver._Redirect("https://blog.naver.com/user/223456789012"),
+                "https://blog.naver.com/user/223456789012",
+            ]
+        )
+        got = link_resolver.resolve_redirect_url(
+            "https://naver.me/resolve-test-1",
+            opener=opener,
+        )
+        self.assertEqual(got, "https://blog.naver.com/user/223456789012")
+
+    def test_bridge_query_skips_http(self):
+        got = link_resolver.resolve_redirect_url(
+            "https://link.naver.com/bridge?url=https%3A%2F%2Fblog.naver.com%2Fuser%2F1"
+        )
+        self.assertEqual(got, "https://blog.naver.com/user/1")
+
+    def test_failure_returns_none(self):
+        opener = _ScriptedOpener([TimeoutError("slow")])
+        self.assertIsNone(
+            link_resolver.resolve_redirect_url(
+                "https://naver.me/resolve-test-fail",
+                opener=opener,
+            )
+        )
+
+
 class TransientRedirectTest(unittest.TestCase):
     def test_is_transient_redirect(self):
         self.assertTrue(link_resolver._is_transient_redirect("https://naver.me/FZo67OQz"))

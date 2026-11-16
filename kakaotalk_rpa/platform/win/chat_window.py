@@ -299,3 +299,32 @@ def ensure_room_open_for_calibration(pid: int, room_name: str) -> tuple[int, tup
         pass
     time.sleep(0.2)
     return hwnd, chat_window_rect(hwnd)
+
+
+def list_open_chat_window_titles(pid: int) -> list[str]:
+    """
+    지금 열려 있는 대화창·톡게시판 창의 제목들(메인 "카카오톡" 창과 제목 없는
+    보조 창은 제외). 자동 실행을 시작하기 전에 닫혀 있어야 하는 창들이다 —
+    열려 있으면 방 검색용 키 입력이 그 창으로 들어갈 수 있다.
+    """
+    import win32process
+
+    titles: list[str] = []
+
+    def cb(hwnd: int, _: object) -> bool:
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+                return True
+            if win32gui.GetClassName(hwnd) != "EVA_Window_Dblclk":
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if title and title != "카카오톡":
+                titles.append(title)
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(cb, None)
+    return titles

@@ -63,3 +63,34 @@ def _find_prior_vote(
         if v.get("vote_title") == vote_title:
             return v
     return None
+
+
+def resume_start_seq(prior_vote: Optional[dict], prior_urls: List[str]) -> int:
+    """
+    이어서 추출을 시작할 댓글 순번.
+
+    예전엔 "이미 받은 URL 개수 + 1"만 썼는데, 댓글 하나에 링크가 둘씩 달리는
+    방에서는 URL 개수가 실제 마지막 순번보다 커져, 그 사이 순번의 새 댓글을
+    "이미 받은 구간"으로 보고 건너뛸 수 있다. 지난 실행에서 실제로 읽은 최대
+    순번(`max_seq_seen`)이 저장돼 있으면 그 다음 번호와 비교해 **더 작은 쪽**을
+    쓴다 — 시작점이 낮으면 이미 받은 댓글을 조금 더 읽을 뿐(중복은 합칠 때
+    걸러짐) 놓치는 것은 없다. 순번으로 잘못 읽힌 큰 숫자가 저장돼 있어도
+    URL 개수 기준보다 뒤로 밀리지 않는다.
+    """
+    by_count = len(prior_urls) + 1
+    max_seq = (prior_vote or {}).get("max_seq_seen")
+    if isinstance(max_seq, int) and max_seq > 0:
+        return min(by_count, max_seq + 1)
+    return by_count
+
+
+def merged_max_seq(
+    prior_vote: Optional[dict], load_info: Optional[dict], *, accumulate: bool
+) -> Optional[int]:
+    """이번에 읽은 최대 순번(이어서 추출이면 이전 값과 합쳐서). 모르면 None."""
+    seq_range = (load_info or {}).get("seq_range")
+    values = [seq_range[1]] if seq_range else []
+    if accumulate:
+        values.append((prior_vote or {}).get("max_seq_seen"))
+    values = [v for v in values if isinstance(v, int) and v > 0]
+    return max(values) if values else None

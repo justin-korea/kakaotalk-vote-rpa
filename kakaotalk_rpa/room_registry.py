@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import List, Optional
 
@@ -181,6 +181,9 @@ class RoomRecord:
     last_found_at: Optional[str] = None
     chat_id: Optional[str] = None
     seq: Optional[int] = None
+    # DB room_name. 카카오톡 방 제목이 아니라 관리 라벨이고,
+    # "짧은저녁 18~21~23"처럼 시작~종료~공감방문마감이 붙어 있다.
+    label: Optional[str] = None
 
     def to_dict(self) -> dict:
         out: dict = {
@@ -199,11 +202,14 @@ class RoomRecord:
             out["last_found_at"] = self.last_found_at
         if self.chat_id:
             out["chat_id"] = self.chat_id
+        if self.label:
+            out["label"] = self.label
         return out
 
     @classmethod
     def from_dict(cls, data: dict) -> "RoomRecord":
         seq = data.get("seq")
+        label = str(data.get("label") or "").strip() or None
         return cls(
             name=data["name"],
             votes=VoteSettings.from_dict(data.get("votes")),
@@ -213,7 +219,109 @@ class RoomRecord:
             last_found_at=data.get("last_found_at") or data.get("last_opened_at"),
             chat_id=data.get("chat_id"),
             seq=int(seq) if seq is not None else None,
+            label=label,
         )
+
+
+_CLOCK = r"(\d{1,2})(?::(\d{2}))?"
+_SCHEDULE_TRIPLE = re.compile(rf"{_CLOCK}\s*~\s*{_CLOCK}\s*~\s*{_CLOCK}")
+_SCHEDULE_PAIR = re.compile(rf"{_CLOCK}\s*~\s*{_CLOCK}")
+
+
+@dataclass(frozen=True)
+class RoomScheduleWindow:
+    """DB 방 이름에 적힌 하루 일정. 시작 전에는 투표 목록이 없다."""
+
+    start: time
+    end: time
+    visit_deadline: Optional[time] = None
+
+
+def _clock(hour: str, minute: Optional[str]) -> time:
+    hh = int(hour)
+    mm = int(minute or 0)
+    if hh == 24 and mm == 0:
+        return time(23, 59)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"시각이 아님: {hour}:{minute}")
+    return time(hh, mm)
+
+
+def parse_room_schedule(text: str) -> List[RoomScheduleWindow]:
+    """
+    DB `room_name`에 붙은 시간.
+
+    `18~21~23`은 18시 시작, 21시 투표 종료, 23시 공감방문 마감이다.
+    `00~15 15~22`, `06~21, 21~23:55`처럼 가운데 시각이 이어진 두 쌍도
+    같은 세 시각으로 읽는다. 시작 시각 전에는 목록이 생기지 않는다.
+    """
+    if not text:
+        return []
+    windows: List[RoomScheduleWindow] = []
+    covered: List[tuple[int, int]] = []
+    for match in _SCHEDULE_TRIPLE.finditer(text):
+        try:
+            windows.append(
+                RoomScheduleWindow(
+                    start=_clock(match.group(1), match.group(2)),
+                    end=_clock(match.group(3), match.group(4)),
+                    visit_deadline=_clock(match.group(5), match.group(6)),
+                )
+            )
+        except ValueError:
+            continue
+        covered.append((match.start(), match.end()))
+
+    pairs: List[tuple[time, time]] = []
+    for match in _SCHEDULE_PAIR.finditer(text):
+        if any(start <= match.start() < end for start, end in covered):
+            continue
+        try:
+            pairs.append(
+                (_clock(match.group(1), match.group(2)), _clock(match.group(3), match.group(4)))
+            )
+        except ValueError:
+            continue
+
+    index = 0
+    while index < len(pairs):
+        start, end = pairs[index]
+        if index + 1 < len(pairs) and pairs[index + 1][0] == end:
+            windows.append(
+                RoomScheduleWindow(
+                    start=start, end=end, visit_deadline=pairs[index + 1][1]
+                )
+            )
+            index += 2
+            continue
+        windows.append(RoomScheduleWindow(start=start, end=end))
+        index += 1
+    return windows
+
+
+def schedule_windows_for_room(room: RoomRecord) -> List[RoomScheduleWindow]:
+    """라벨(DB room_name)을 먼저 보고, 시간이 없으면 카카오톡 방 이름을 본다."""
+    found = parse_room_schedule(room.label or "")
+    if found:
+        return found
+    return parse_room_schedule(room.name or "")
+
+
+def vote_list_starts_at(
+    room: RoomRecord, *, now: Optional[datetime] = None
+) -> Optional[time]:
+    """
+    오늘 일정 중 이미 시작된 창이 하나도 없으면 가장 이른 시작 시각.
+    그 시각 전에는 채팅창을 열지 않는다. 시간이 없거나 이미 시작됐으면 None.
+    """
+    windows = schedule_windows_for_room(room)
+    if not windows:
+        return None
+    now = now or datetime.now()
+    now_t = now.time().replace(microsecond=0)
+    if any(now_t >= window.start for window in windows):
+        return None
+    return min(window.start for window in windows)
 
 
 def _group_api_rooms(rows: List[dict]) -> dict:
@@ -270,9 +378,15 @@ def _group_api_rooms(rows: List[dict]) -> dict:
             votes["end_times"] = bucket["end_times"]
         if bucket["room_ids"]:
             votes["room_ids"] = bucket["room_ids"]
-        rooms_out.append(
-            {"name": name, "votes": votes, "_sort_room_name": bucket["sort_room_name"] or name}
-        )
+        room_out = {
+            "name": name,
+            "votes": votes,
+            "_sort_room_name": bucket["sort_room_name"] or name,
+        }
+        label = (bucket["sort_room_name"] or "").strip()
+        if label:
+            room_out["label"] = label
+        rooms_out.append(room_out)
 
     rooms_out.sort(key=lambda r: r["_sort_room_name"])
     for seq, room in enumerate(rooms_out, start=1):

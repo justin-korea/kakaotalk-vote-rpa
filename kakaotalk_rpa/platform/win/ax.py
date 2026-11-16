@@ -519,6 +519,60 @@ def activate_app(pid: int) -> None:
     except Exception:
         pass
     time.sleep(0.15)
+    _ensure_foreground(hwnd)
+
+
+def _ensure_foreground(hwnd: int) -> bool:
+    """
+    hwnd가 실제로 맨 앞(키 입력을 받는) 창이 됐는지 확인하고, 아니면 더 강한
+    방법으로 다시 시도한다.
+
+    SetForegroundWindow는 우리 프로세스가 앞에 있지 않으면 Windows가 조용히
+    거부한다. 그 상태로 Ctrl+F·붙여넣기를 보내면 메인 창이 아니라 그때 앞에
+    있던 다른 대화창으로 들어가, 방 검색이 전부 실패한다(2026-11-16 실사용
+    로그 — 다른 대화창이 열려 있던 실행에서 7개 방이 모두 "채팅방을 찾지
+    못했습니다"로 끝남, 포커스는 내내 그 대화창에 있었음).
+    """
+    import win32api
+    import win32gui
+    import win32process
+
+    def is_fg() -> bool:
+        try:
+            return win32gui.GetForegroundWindow() == hwnd
+        except Exception:
+            return False
+
+    if is_fg():
+        return True
+
+    # 1) 지금 앞에 있는 창의 스레드에 우리 스레드를 붙이면 전환 권한이 생긴다.
+    try:
+        fg = win32gui.GetForegroundWindow()
+        fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+        cur_tid = win32api.GetCurrentThreadId()
+        if fg_tid and fg_tid != cur_tid:
+            _user32.AttachThreadInput(cur_tid, fg_tid, True)
+            try:
+                win32gui.BringWindowToTop(hwnd)
+                win32gui.SetForegroundWindow(hwnd)
+            finally:
+                _user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:
+        pass
+    time.sleep(0.1)
+    if is_fg():
+        return True
+
+    # 2) Alt 키를 한 번 눌렀다 떼면 전환 잠금이 풀린다.
+    try:
+        _user32.keybd_event(0x12, 0, 0, 0)
+        _user32.keybd_event(0x12, 0, 0x0002, 0)
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    time.sleep(0.1)
+    return is_fg()
 
 
 def app_root(pid: int) -> Any:

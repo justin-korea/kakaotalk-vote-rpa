@@ -14,8 +14,25 @@ import yaml
 from kakaotalk_rpa.ax import find_kakaotalk_pid
 from kakaotalk_rpa.chat_harvest import extract_vote_urls_for_room, focus_main_chat_list
 from kakaotalk_rpa.platform import current_platform
-from kakaotalk_rpa.room_registry import RoomRecord, VoteSettings
-from kakaotalk_rpa.vote_merge import _find_prior_vote, _is_after_end_time, _merge_urls
+from kakaotalk_rpa.room_registry import RoomRecord, VoteSettings, vote_list_starts_at
+from kakaotalk_rpa.vote_merge import (
+    _find_prior_vote,
+    _is_after_end_time,
+    _merge_urls,
+    resume_start_seq,
+)
+
+
+def _skip_if_vote_not_started(room: RoomRecord) -> bool:
+    """시작 시각 전에는 목록이 없으므로 채팅창을 열지 않는다. 결과는 저장하지 않는다."""
+    start = vote_list_starts_at(room)
+    if start is None:
+        return False
+    print(
+        f"\n=== {room.name} (patterns={list(room.votes.title_patterns)}) === "
+        f"[스킵 — {start.strftime('%H:%M')} 이전에는 투표 목록이 없어 창을 열지 않음]"
+    )
+    return True
 
 
 def _manual_vote_title(room_name: str, pattern: Optional[str]) -> str:
@@ -422,6 +439,9 @@ def extract_all_rooms_resumable(
                 on_progress(results)
             continue
 
+        if _skip_if_vote_not_started(room):
+            continue
+
         try:
             focus_main_chat_list(pid)
         except Exception as exc:
@@ -539,6 +559,9 @@ def extract_all_rooms_manual(
                 on_progress(results)
             continue
 
+        if _skip_if_vote_not_started(room):
+            continue
+
         prior_votes = list((prior or {}).get("votes") or [])
 
         # 방 하나에 투표 카드가 여러 개(count>1) 있을 수 있다(2026-07-07
@@ -635,7 +658,9 @@ def extract_all_rooms_manual(
             # "개수+1번째부터가 새 구간"이라는 근사치지만 OCR 오독으로 통째로
             # 망가지는 것보다 훨씬 안전하다.
             resume_from_seq = (
-                len(prior_urls) + 1 if (end_time_str and prior_urls) else None
+                resume_start_seq(prior_vote, prior_urls)
+                if (end_time_str and prior_urls)
+                else None
             )
 
             print(f"\n=== {room.name} ===")
@@ -696,7 +721,7 @@ def extract_all_rooms_manual(
 
             try:
                 data = harvest_urls_from_current_screen(
-                    pid, room.name, resume_from_seq=resume_from_seq
+                    pid, room.name, resume_from_seq=resume_from_seq, known_urls=prior_urls
                 )
             except Exception as exc:
                 print(f"[vote] 오류: {exc}")
@@ -719,6 +744,17 @@ def extract_all_rooms_manual(
                 added = len(combined) - len(prior_urls)
                 vote["urls"] = combined
                 vote["url_count"] = len(combined)
+                # 다음 이어서 추출의 시작점 계산용(vote_merge.resume_start_seq) —
+                # 이번에 읽은 최대 순번을 이전 값과 합쳐 저장한다.
+                seq_values = [
+                    v
+                    for v in (
+                        vote.get("max_seq_seen"),
+                        (prior_vote or {}).get("max_seq_seen") if end_time_str else None,
+                    )
+                    if isinstance(v, int) and v > 0
+                ]
+                vote["max_seq_seen"] = max(seq_values) if seq_values else None
                 # url_count가 이어서 추출 시 이전 회차분까지 누적하므로
                 # (위 combined), 클릭/캐시 통계도 같은 방식으로 누적해야
                 # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13

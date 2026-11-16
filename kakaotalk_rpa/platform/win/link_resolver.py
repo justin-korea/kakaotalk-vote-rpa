@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+import urllib.parse
+import urllib.request
 from typing import Callable, Optional, Set
 
 import win32api
@@ -249,6 +251,85 @@ _TRANSIENT_REDIRECT_MIN_SEC = 12.0
 def _is_transient_redirect(url: str) -> bool:
     low = url.lower()
     return any(m in low for m in _TRANSIENT_REDIRECT_MARKERS)
+
+
+class _Redirect(Exception):
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+
+class _StopRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        raise _Redirect(newurl)
+
+
+_redirect_opener = urllib.request.build_opener(_StopRedirect)
+_redirect_cache: dict[str, str] = {}
+_REDIRECT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def _unwrap_bridge(url: str) -> Optional[str]:
+    """link.naver.com/bridge?url=최종주소 는 HTTP 없이 바로 꺼낸다."""
+    parsed = urllib.parse.urlparse(url)
+    if "link.naver.com" not in (parsed.netloc or "").lower():
+        return None
+    dest = (urllib.parse.parse_qs(parsed.query).get("url") or [None])[0]
+    if dest and dest.startswith("http") and not _is_transient_redirect(dest):
+        return dest
+    return None
+
+
+def resolve_redirect_url(
+    url: str,
+    *,
+    timeout: float = 3.0,
+    max_hops: int = 6,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> Optional[str]:
+    """
+    단축 주소를 HTTP 리다이렉트로 따라간다. 최종 주소가 아니면 None.
+    호출부는 None이면 브라우저로 넘긴다.
+    """
+    cached = _redirect_cache.get(url)
+    if cached:
+        return cached
+    bridged = _unwrap_bridge(url)
+    if bridged:
+        _redirect_cache[url] = bridged
+        return bridged
+
+    client = opener or _redirect_opener
+    current = url
+    for _ in range(max_hops):
+        if not current.lower().startswith("http"):
+            return None
+        request = urllib.request.Request(
+            current,
+            headers={"User-Agent": _REDIRECT_UA, "Accept": "text/html"},
+            method="GET",
+        )
+        try:
+            with client.open(request, timeout=timeout) as response:
+                final = response.geturl()
+        except _Redirect as exc:
+            nxt = urllib.parse.urljoin(current, exc.url.strip())
+            if not nxt or nxt == current:
+                return None
+            current = nxt
+            continue
+        except Exception:
+            return None
+        if final and not _is_transient_redirect(final):
+            _redirect_cache[url] = final
+            return final
+        return None
+    if current and not _is_transient_redirect(current) and current != url:
+        _redirect_cache[url] = current
+        return current
+    return None
 
 
 def click_link_and_resolve_url(

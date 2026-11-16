@@ -27,10 +27,7 @@ from kakaotalk_rpa.ax import (
     read_node,
     scroll_down,
 )
-from kakaotalk_rpa.room_finder import (
-    click_room_in_chatlist_now,
-    click_room_via_search_now,
-)
+from kakaotalk_rpa.room_finder import click_room_via_search_now
 from kakaotalk_rpa.room_registry import VoteSettings
 from kakaotalk_rpa.search import _ensure_chat_tab, find_chat_window_title
 from kakaotalk_rpa.platform.keys import (
@@ -292,41 +289,29 @@ def open_room_window(
 ) -> Tuple[Optional[Any], str, Optional[str]]:
     """
     등록된 방 이름과 title 이 정확히 같은 채팅창만 사용.
-    목록에서 찾을 때는 이름 인식 즉시 더블클릭 (새 글로 목록 위치가 바뀌기 전).
+    채팅 목록을 훑어 클릭하는 경로는 쓰지 않는다 — 실측에서 방마다 약 13초를
+    쓰고 전부 실패한 뒤 검색으로 열렸다.
     """
-    # 1) 이미 해당 방 창이 열려 있으면 목록 클릭 없이 포커스만
+    # 1) 이미 해당 방 창이 열려 있으면 검색 없이 포커스만
     root, scope, title = find_chat_root(pid, room_name)
     if scope == "window" and _room_name_matches(title, room_name):
         _focus_chat_window(pid, root, room_name)
         _win_normalize_chat_room(pid, room_name)
         return root, scope, title
 
-    # 2) 목록에서 이름 인식 즉시 더블클릭 (새 글로 위치 바뀌기 전)
     from kakaotalk_rpa.console import trace
 
     activate_app(pid)
     _ensure_chat_tab(app_root(pid))
-    try:
-        matched = click_room_in_chatlist_now(pid, room_name)
-        trace(f"방열기_목록직접클릭 matched={matched!r}")
-    except Exception as exc:
-        # 목록에 안 보이면 검색 — 결과도 발견 즉시 클릭
-        trace(f"방열기_목록직접클릭_실패({exc}) → 검색 전환")
-        matched = click_room_via_search_now(pid, room_name)
-        trace(f"방열기_검색클릭 matched={matched!r}")
+    matched = click_room_via_search_now(pid, room_name)
+    trace(f"방열기_검색클릭 matched={matched!r}")
 
     time.sleep(pause_sec)
     root, scope, title = find_chat_root(pid, room_name)
     trace(f"방열기_1차검증 scope={scope!r} title={title!r}")
     if scope != "window" or not _room_name_matches(title, room_name):
-        # 목록이 밀렸을 수 있음 → 다시 찾아 즉시 클릭
-        try:
-            matched = click_room_in_chatlist_now(pid, room_name)
-            trace(f"방열기_재시도_목록직접클릭 matched={matched!r}")
-        except Exception as exc:
-            trace(f"방열기_재시도_목록직접클릭_실패({exc}) → 검색 전환")
-            matched = click_room_via_search_now(pid, room_name)
-            trace(f"방열기_재시도_검색클릭 matched={matched!r}")
+        matched = click_room_via_search_now(pid, room_name)
+        trace(f"방열기_재시도_검색클릭 matched={matched!r}")
         time.sleep(pause_sec)
         root, scope, title = find_chat_root(pid, room_name)
         trace(f"방열기_2차검증 scope={scope!r} title={title!r}")
@@ -2529,18 +2514,37 @@ def _is_vote_list_visible(pid: int, title_patterns: Sequence[str]) -> bool:
     return bool(cards)
 
 
+def _click_detail_back(pid: int) -> bool:
+    """상세 ← 를 Tab×3 다음 Space로 누른다. 상세 OCR 성공 여부와 무관하다."""
+    from kakaotalk_rpa.platform.loader import current_platform
+
+    if current_platform() != "win":
+        return False
+    panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+    hwnd = getattr(panel, "hwnd", None) if panel else None
+    if not hwnd:
+        return False
+    from kakaotalk_rpa.platform.win.talkboard import click_detail_back_win
+
+    return click_detail_back_win(
+        hwnd,
+        pid=pid,
+        chat_hwnd=_session_chat_hwnd,
+        allow_esc=False,
+    )
+
+
 def close_vote_detail_to_list(pid: int, *, max_esc: int = 3) -> bool:
-    """투표 상세 → 목록 복귀 (톡게시판 유지). Esc 반복."""
-    # activate_app(pid)는 항상 "카카오톡" 메인 창을 우선 포커스해 불필요하게
-    # 화면이 튀게 만든다(2026-07-06 사용자 관찰로 확인) — 현재 방 채팅창이
-    # 있으면 그 창만 포커스한다. 이미 아는 채팅창이 있는데 그 포커스 시도만
-    # 실패한 경우엔(2026-07-09 사용자 관찰 — 이 폴백이 톡게시판 작업 중
-    # 메인 창으로 포커스가 튀는 원인 중 하나였고, 그 상태에서 이어지는 Esc가
-    # 메인 창(예: 검색창)에 떨어져 오동작·크래시로 이어질 수 있음) 더 이상
-    # activate_app로 폴백하지 않고 그냥 Esc를 시도한다(기존 포커스가 이미
-    # 톡게시판이면 정상 동작, 아니면 아래 `_vote_detail_open` 재확인으로
-    # 호출부가 감지함) — 채팅창 자체를 아예 모를 때만(폴백할 다른 정보가
-    # 없음) activate_app을 쓴다.
+    """투표 상세 → 목록 복귀 (톡게시판 유지).
+
+    댓글을 끝까지 불러온 뒤에는 '이전 댓글 보기'가 화면에 없어 상세로
+    인식되지 않는다. 그때는 Esc가 나가지 않고 상세에 남는다(2026-11-16
+    15:59 로그). 왼쪽 위 ← 는 그 화면에서도 목록으로 돌아간다.
+    """
+    if _click_detail_back(pid):
+        _invalidate_talkboard_ocr(pid)
+        return True
+    # Windows가 아니거나 패널 hwnd를 못 찾을 때만 Esc.
     if _session_chat_hwnd:
         try:
             from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
@@ -2558,6 +2562,28 @@ def close_vote_detail_to_list(pid: int, *, max_esc: int = 3) -> bool:
     return not _vote_detail_open(pid)
 
 
+def _invalidate_talkboard_ocr(pid: int) -> None:
+    panel = _talkboard_panel(pid)
+    hwnd = getattr(panel, "hwnd", None) if panel else None
+    if not hwnd:
+        return
+    try:
+        from kakaotalk_rpa.platform.win.ocr import invalidate
+
+        invalidate(hwnd)
+    except Exception:
+        pass
+
+
+def _talkboard_still_open(pid: int) -> bool:
+    try:
+        from kakaotalk_rpa.platform.win.talkboard import is_talkboard_open
+
+        return is_talkboard_open(pid, chat_hwnd=_session_chat_hwnd)
+    except Exception:
+        return False
+
+
 def _ensure_on_vote_list(
     pid: int,
     room_name: str,
@@ -2565,20 +2591,74 @@ def _ensure_on_vote_list(
     log: StepLog,
     prefix: str,
 ) -> bool:
-    """다음 투표 클릭 전 목록 화면 보장."""
+    """다음 투표 클릭 전 목록 화면 보장.
+
+    상세를 닫은 직후 OCR이 목록을 한 번 놓치면, 예전에는 톡게시판을 Esc로
+    닫고 채팅방부터 다시 열었다. 게시판이 열려 있으면 왼쪽 위 ← 로 목록에
+    돌아간다. 상세 OCR은 댓글을 다 연 뒤에 실패하므로, 목록이 아니면
+    인식 결과와 상관없이 ← 를 누른다.
+    """
+    from kakaotalk_rpa.console import trace
+
+    _invalidate_talkboard_ocr(pid)
+    if _is_vote_list_visible(pid, title_patterns):
+        return True
+    # 직전 투표의 뒤로가기 클릭이 목록 렌더보다 빠를 수 있다. 한 번 더 보고 누른다.
+    time.sleep(0.4)
+    _invalidate_talkboard_ocr(pid)
     if _is_vote_list_visible(pid, title_patterns):
         return True
 
-    if _vote_detail_open(pid):
-        ok = close_vote_detail_to_list(pid)
+    trace(f"{prefix} 목록이 아님 — 상세 뒤로가기로 목록 복귀")
+    close_vote_detail_to_list(pid)
+    _invalidate_talkboard_ocr(pid)
+    if _is_vote_list_visible(pid, title_patterns):
         log.add(
             f"{prefix}_목록_복귀",
-            ok and _is_vote_list_visible(pid, title_patterns),
-            CHANNEL_KEYBOARD,
-            "Esc로 상세→목록",
+            True,
+            CHANNEL_MOUSE,
+            "뒤로가기로 상세→목록",
         )
-        if _is_vote_list_visible(pid, title_patterns):
-            return True
+        return True
+
+    if _talkboard_still_open(pid):
+        panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+        hwnd = getattr(panel, "hwnd", None) if panel else None
+        screen = ""
+        if hwnd:
+            try:
+                from kakaotalk_rpa.platform.win.talkboard import (
+                    talkboard_screen_state_win,
+                )
+
+                screen = talkboard_screen_state_win(hwnd).get("screen") or ""
+            except Exception:
+                screen = ""
+        # 공지 탭에 있을 때만 투표 탭을 누른다. 상세 헤더의 '상세보기' 글자를
+        # 투표 탭 좌표로 찍으면 목록으로 돌아가지 않는다(2026-11-16 16:01 로그).
+        if screen == "notice" and hwnd:
+            trace(f"{prefix} 톡게시판은 공지 탭 — 닫지 않고 투표 탭만 누름")
+            from kakaotalk_rpa.platform.win.talkboard import (
+                ensure_talkboard_vote_tab_win,
+            )
+
+            ensure_talkboard_vote_tab_win(pid, hwnd, chat_hwnd=_session_chat_hwnd)
+            _invalidate_talkboard_ocr(pid)
+            if _is_vote_list_visible(pid, title_patterns):
+                log.add(
+                    f"{prefix}_목록_유지",
+                    True,
+                    CHANNEL_LOGIC,
+                    "공지 탭에서 투표 탭으로 목록 확인",
+                )
+                return True
+        log.add(
+            f"{prefix}_목록_유지",
+            False,
+            CHANNEL_MOUSE,
+            "뒤로가기 후에도 목록 OCR 실패 — 재오픈 생략",
+        )
+        return False
 
     board = open_talkboard_vote_tab(pid, room_name)
     log.entries.extend(board.get("steps") or [])
@@ -2592,8 +2672,8 @@ def _ensure_on_vote_list(
     return ok
 
 
-def close_vote_panel(pid: int) -> None:
-    close_vote_detail_to_list(pid)
+def close_vote_panel(pid: int) -> bool:
+    return close_vote_detail_to_list(pid)
 
 
 def _close_room_after_extraction(pid: int, room_name: str) -> dict:
@@ -3095,6 +3175,7 @@ def load_comments_and_harvest_urls_via_click(
     scroll_pause_sec: float = 0.2,
     skip_prep: bool = False,
     resume_from_seq: Optional[int] = None,
+    known_urls: Optional[Sequence[str]] = None,
 ) -> dict:
     """
     댓글 URL을 하이브리드 방식으로 수집한다 (2026-07-06, 사용자 요청).
@@ -3183,6 +3264,32 @@ def load_comments_and_harvest_urls_via_click(
     )
 
     cache = BloggerCache()
+
+    # 이어서 추출에서 "이 댓글은 이미 받은 것인가"를 순번이 아니라 URL로 판단하기
+    # 위한 집합 — 댓글에 순번을 안 쓰는 방(4번 방 등)에서는 순번 기준이 아예
+    # 통하지 않아, 불러온 범위가 지난번 수집분과 이어지는지 알 길이 없었다
+    # (2026-11-16 실사용 로그: 그런 방은 OCR이 읽은 엉뚱한 숫자로 판단하고 있었음).
+    def _known_key(url: str) -> str:
+        normalized = normalize_harvested_url(url)
+        vid = clip_video_identity_key(normalized)
+        return f"vid:{vid}" if vid else normalized.lower()
+
+    known_keys: set[str] = (
+        {_known_key(u) for u in known_urls} if (known_urls and resume_from_seq is not None) else set()
+    )
+
+    def _already_collected(text: str) -> Optional[bool]:
+        """댓글의 URL이 전부 이미 받은 것이면 True, 새 것이 있으면 False, 판단 불가면 None."""
+        if not known_keys:
+            return None
+        from kakaotalk_rpa.platform.win.comment_clipboard import parse_comment
+        from kakaotalk_rpa.platform.win.link_resolver import _is_transient_redirect
+
+        _seq, urls = parse_comment(text)
+        plain = [u for u in _filter_urls(urls) if not _is_transient_redirect(u)]
+        if not plain:
+            return None  # URL이 없거나 단축 주소뿐 — 풀어 보기 전에는 알 수 없다
+        return all(_known_key(u) in known_keys for u in plain)
     # activate_app(pid)는 항상 "카카오톡" 메인 창을 우선 포커스한다 — 이
     # 함수는 이미 특정 방의 톡게시판(투표 상세)을 열어둔 상태에서 호출되는데,
     # 여기서 무조건 activate_app을 부르면 작업 중이던 톡게시판에서 메인
@@ -3281,6 +3388,59 @@ def load_comments_and_harvest_urls_via_click(
             seqs.extend(find_comment_seq_numbers(hwnd))
         return seqs
 
+    def resume_seqs_in_view() -> List[int]:
+        """
+        이어서 추출에서 "이전 댓글 보기를 더 눌러야 하나"를 판단할 순번 —
+        지금 불러와져 있는 댓글 중 가장 오래된 것들(화면 위쪽)의 순번을
+        클립보드로 정확히 읽는다.
+
+        예전엔 OCR 순번(`ocr_seqs_in_view`)으로 판단했는데, OCR은 투표 항목의
+        "(1)" 같은 다른 숫자를 순번 1로 읽는 일이 잦아 거의 항상 "이미 확보한
+        구간까지 보인다"로 판정해 클릭을 생략했다. 상세 화면은 처음에 최근
+        20개만 불러오므로, 지난 실행 이후 새 댓글이 20개를 넘으면 그 앞부분이
+        불러와지지 않은 채 지나간다(2026-11-16 실사용 로그 — 한 방은 새 댓글이
+        정확히 20개여서 가까스로 이어졌음). 댓글에 순번이 없어 하나도 못
+        읽는 방에서만 OCR 값으로 폴백한다.
+        """
+        hwnd = _resolve_panel_hwnd()
+        if hwnd:
+            try:
+                from kakaotalk_rpa.platform.win.comment_clipboard import (
+                    parse_comment,
+                    scan_comments_in_view,
+                )
+
+                center = _vote_comment_scroll_center(pid)
+                for attempt in range(3):
+                    texts = scan_comments_in_view(hwnd)
+                    # 화면 맨 위(= 불러와진 것 중 가장 오래된 댓글)부터 보아, 처음으로
+                    # 판단 가능한 댓글이 이미 받은 것이면 지난번 수집분과 이어진
+                    # 것이고, 새 것이면 그 위에 아직 안 불러온 새 댓글이 더 있을 수
+                    # 있다. 호출부는 순번 목록의 최솟값을 시작 순번과 비교하므로,
+                    # 그 판단을 "시작 순번(이어짐) / 시작 순번+1(더 불러와야 함)"로
+                    # 돌려준다.
+                    for text in texts:
+                        collected = _already_collected(text)
+                        if collected is None:
+                            continue
+                        trace(
+                            "이어서 추출 — 불러와진 가장 오래된 댓글이 "
+                            + ("이미 받은 것(이어짐)" if collected else "새 댓글(더 불러와야 함)")
+                            + f": {text[:40]!r}"
+                        )
+                        return [resume_from_seq if collected else resume_from_seq + 1]
+                    seqs = [s for s in (parse_comment(t)[0] for t in texts) if s is not None]
+                    if seqs:
+                        return seqs
+                    if texts or not center:
+                        break
+                    # 화면에 댓글이 아직 안 보이면(투표 본문이 길 때) 조금 내려 다시 본다.
+                    mouse_scroll_at(center[0], center[1], lines=-3, times=1)
+                    time.sleep(0.3)
+            except Exception:
+                pass
+        return ocr_seqs_in_view()
+
     def ensure_browser() -> Optional[int]:
         nonlocal browser_hwnd
         import win32gui
@@ -3357,13 +3517,39 @@ def load_comments_and_harvest_urls_via_click(
         from kakaotalk_rpa.platform.win.link_resolver import (
             _is_transient_redirect,
             open_url_in_browser,
+            resolve_redirect_url,
         )
 
         hwnd = _resolve_panel_hwnd()
         if not hwnd:
             return None
         t0 = time.monotonic()
-        texts = scan_comments_in_view(hwnd, known=processed_rows)
+        is_old = None
+        if resume_from_seq is not None:
+            # 이어서 추출 — 이미 받은 순번 구간의 댓글이 연속으로 보이면 그
+            # 화면의 위쪽은 하나씩 복사해 보지 않고 넘어간다.
+            def is_old(text: str) -> bool:
+                # URL로 판단할 수 있으면 그게 우선이다 — 순번은 앞 구간이어도
+                # URL이 아직 안 받은 것이면 "이미 받은 댓글"이 아니다.
+                collected = _already_collected(text)
+                if collected is not None:
+                    return collected
+                seq, _urls = parse_comment(text)
+                return seq is not None and seq < resume_from_seq
+
+        # 직전 화면에서 복사에 실패한 댓글이 있었으면, 이번 화면은 이미 읽은
+        # 댓글에서 멈추지 않고 끝까지 훑어 그 댓글을 다시 읽을 기회를 준다.
+        from kakaotalk_rpa.platform.win import comment_clipboard as _clip_mod
+
+        retry_full = _clip_mod.last_scan_had_copy_failure
+        if retry_full:
+            trace("직전 화면에 복사 실패한 댓글이 있어 이번 화면은 끝까지 다시 훑음")
+        texts = scan_comments_in_view(
+            hwnd,
+            known=processed_rows,
+            is_old=is_old,
+            stop_after_known=10**6 if retry_full else 2,
+        )
         if not texts:
             return None
         added = 0
@@ -3377,25 +3563,35 @@ def load_comments_and_harvest_urls_via_click(
             seq, urls = parse_comment(text)
             if seq is not None:
                 all_seqs_seen.add(seq)
-                if resume_from_seq is not None and seq < resume_from_seq:
+                # 순번이 이미 받은 구간이어도, URL이 아직 안 받은 것으로 확인되면
+                # 건너뛰지 않는다(지난 실행에서 빠진 댓글을 다시 만나면 채운다).
+                if (
+                    resume_from_seq is not None
+                    and seq < resume_from_seq
+                    and _already_collected(text) is not False
+                ):
                     skipped_before_resume += 1
                     continue
             for url in _filter_urls(urls):
                 via_browser = False
                 if _is_transient_redirect(url):
-                    # 단축 주소는 전용 브라우저에서 직접 열어 최종 주소로 푼다.
-                    bh = ensure_browser()
-                    resolved = None
-                    if bh:
-                        resolved = click_link_and_resolve_url(
-                            (0.0, 0.0),
-                            bh,
-                            click_fn=lambda _x, _y, u=url: open_url_in_browser(u),
-                            timeout=_SHORT_URL_CLICK_TIMEOUT_SEC,
-                            expect_transient_redirect=True,
-                        )
-                        refocus_kakao()
-                    trace(f"단축 주소 해석 {url!r} -> {resolved!r}")
+                    # HTTP 리다이렉트가 되면 브라우저를 열지 않는다.
+                    # 중간 페이지에서 멈추거나 실패하면 전용 브라우저로 넘긴다.
+                    resolved = resolve_redirect_url(url)
+                    if resolved:
+                        trace(f"단축 주소 HTTP {url!r} -> {resolved!r}")
+                    else:
+                        bh = ensure_browser()
+                        if bh:
+                            resolved = click_link_and_resolve_url(
+                                (0.0, 0.0),
+                                bh,
+                                click_fn=lambda _x, _y, u=url: open_url_in_browser(u),
+                                timeout=_SHORT_URL_CLICK_TIMEOUT_SEC,
+                                expect_transient_redirect=True,
+                            )
+                            refocus_kakao()
+                        trace(f"단축 주소 해석 {url!r} -> {resolved!r}")
                     if resolved and not _is_transient_redirect(resolved):
                         if not resolved.startswith("http"):
                             resolved = "https://" + resolved.lstrip("/")
@@ -3759,7 +3955,7 @@ def load_comments_and_harvest_urls_via_click(
             # 무조건 1번은 클릭하는 것 같다").
             already_covers_resume_point = False
             if resume_from_seq is not None:
-                initial_seqs = ocr_seqs_in_view()
+                initial_seqs = resume_seqs_in_view()
                 if initial_seqs:
                     phase1_min_seq = min(initial_seqs)
                     if phase1_min_seq <= resume_from_seq:
@@ -3867,7 +4063,11 @@ def load_comments_and_harvest_urls_via_click(
                 # 잡아 불필요한 재시도 스텝을 줄인다.
                 if root.hwnd:
                     _dismiss_network_error_win(pid, root.hwnd)
-                seqs_now = ocr_seqs_in_view()
+                seqs_now = (
+                    resume_seqs_in_view()
+                    if resume_from_seq is not None
+                    else ocr_seqs_in_view()
+                )
                 if seqs_now:
                     cur_min = min(seqs_now)
                     phase1_min_seq = (
@@ -3960,6 +4160,10 @@ def load_comments_and_harvest_urls_via_click(
     seq_gaps: List[List[int]] = []
     if all_seqs_seen:
         lo, hi = min(all_seqs_seen), max(all_seqs_seen)
+        if resume_from_seq is not None:
+            # 이어서 추출에서는 이미 받은 구간을 일부러 건너뛰며 읽으므로, 그
+            # 구간의 빈 번호를 누락으로 보고하지 않는다.
+            lo = max(lo, resume_from_seq)
         gap_start: Optional[int] = None
         for n in range(lo, hi + 1):
             if n in all_seqs_seen:
@@ -4469,7 +4673,11 @@ def check_current_screen_vote_title(pid: int, title_patterns: list) -> tuple[boo
 
 
 def harvest_urls_from_current_screen(
-    pid: int, room_name: str, *, resume_from_seq: Optional[int] = None
+    pid: int,
+    room_name: str,
+    *,
+    resume_from_seq: Optional[int] = None,
+    known_urls: Optional[Sequence[str]] = None,
 ) -> dict:
     """
     반자동 모드(2026-07-07 사용자 요청) — 방 열기~톡게시판 진입~투표 탭~투표
@@ -4489,7 +4697,7 @@ def harvest_urls_from_current_screen(
     """
     log = StepLog()
     load_info = load_comments_and_harvest_urls_via_click(
-        pid, skip_prep=True, resume_from_seq=resume_from_seq
+        pid, skip_prep=True, resume_from_seq=resume_from_seq, known_urls=known_urls
     )
     urls = list(load_info.get("urls") or [])
     log.entries = list(load_info.get("steps") or [])
@@ -4512,6 +4720,7 @@ def harvest_urls_from_current_screen(
                 "urls": urls,
                 "prev_comment_clicks": load_info.get("prev_comment_clicks", 0),
                 "min_seq_seen": load_info.get("min_seq_seen"),
+                "max_seq_seen": merged_max_seq(None, load_info, accumulate=False),
                 "cache_hits": load_info.get("cache_hits", 0),
                 "clicked_new": load_info.get("clicked_new", 0),
             }
@@ -4633,7 +4842,13 @@ def extract_vote_urls_for_room(
     """
     from datetime import date, datetime as _dt
 
-    from kakaotalk_rpa.vote_merge import _find_prior_vote, _is_after_end_time, _merge_urls
+    from kakaotalk_rpa.vote_merge import (
+        _find_prior_vote,
+        _is_after_end_time,
+        _merge_urls,
+        merged_max_seq,
+        resume_start_seq,
+    )
 
     del chat_scroll_rounds
     settings = vote_settings or VoteSettings()
@@ -4771,8 +4986,12 @@ def extract_vote_urls_for_room(
             CHANNEL_LOGIC,
             f"지정 투표 상세 이미 열림 → 목록·클릭 생략 title={vote_title!r}",
         )
-        resume_from_seq = len(prior_urls) + 1 if (end_time_str and prior_urls) else None
-        load_info = load_comments_and_harvest_urls_via_click(pid, resume_from_seq=resume_from_seq)
+        resume_from_seq = (
+            resume_start_seq(prior_vote, prior_urls) if (end_time_str and prior_urls) else None
+        )
+        load_info = load_comments_and_harvest_urls_via_click(
+            pid, resume_from_seq=resume_from_seq, known_urls=prior_urls
+        )
         new_urls = list(load_info.get("urls") or [])
         urls = _merge_urls(prior_urls, new_urls) if end_time_str else new_urls
         log.add(
@@ -4799,6 +5018,9 @@ def extract_vote_urls_for_room(
                 "urls": urls,
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                "max_seq_seen": merged_max_seq(
+                    prior_vote, load_info, accumulate=bool(end_time_str)
+                ),
                 # url_count가 이어서 추출 시 이전 회차분까지 누적하므로(위
                 # urls=_merge_urls), 클릭/캐시 통계도 같은 방식으로 누적해야
                 # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13 사용자
@@ -4945,8 +5167,12 @@ def extract_vote_urls_for_room(
         if not click_info["ok"]:
             continue
 
-        resume_from_seq = len(prior_urls) + 1 if (end_time_str and prior_urls) else None
-        load_info = load_comments_and_harvest_urls_via_click(pid, resume_from_seq=resume_from_seq)
+        resume_from_seq = (
+            resume_start_seq(prior_vote, prior_urls) if (end_time_str and prior_urls) else None
+        )
+        load_info = load_comments_and_harvest_urls_via_click(
+            pid, resume_from_seq=resume_from_seq, known_urls=prior_urls
+        )
         new_urls = list(load_info.get("urls") or [])
         urls = _merge_urls(prior_urls, new_urls) if end_time_str else new_urls
         log.add(
@@ -4974,6 +5200,9 @@ def extract_vote_urls_for_room(
                 "urls": urls,
                 "prev_comment_clicks": load_info["prev_comment_clicks"],
                 "min_seq_seen": load_info["min_seq_seen"],
+                "max_seq_seen": merged_max_seq(
+                    prior_vote, load_info, accumulate=bool(end_time_str)
+                ),
                 # url_count가 이어서 추출 시 이전 회차분까지 누적하므로(위
                 # urls=_merge_urls), 클릭/캐시 통계도 같은 방식으로 누적해야
                 # "URL 개수 = 클릭 + 캐시"가 항상 성립한다(2026-07-13 사용자
@@ -4990,12 +5219,12 @@ def extract_vote_urls_for_room(
             }
         )
 
-        close_vote_panel(pid)
+        back_ok = close_vote_panel(pid)
         log.add(
             f"{prefix}_상세_닫기",
-            True,
-            CHANNEL_KEYBOARD,
-            "Esc",
+            back_ok,
+            CHANNEL_MOUSE,
+            "Tab×3 Space",
         )
         time.sleep(WAIT_AFTER_ESC)
 

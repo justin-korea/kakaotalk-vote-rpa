@@ -693,6 +693,52 @@ def print_startup_guide() -> None:
     input("준비가 되었으면 Enter를 눌러 계속 진행하세요...")
 
 
+def _open_chat_window_titles() -> List[str]:
+    """열려 있는 카카오톡 대화창·톡게시판 창 제목(Windows 전용 — 확인할 수 없으면 빈 목록)."""
+    try:
+        from kakaotalk_rpa.platform.loader import current_platform
+
+        if current_platform() != "win":
+            return []
+        from kakaotalk_rpa.ax import find_kakaotalk_pid
+        from kakaotalk_rpa.platform.win.chat_window import list_open_chat_window_titles
+
+        return list_open_chat_window_titles(find_kakaotalk_pid())
+    except Exception:
+        return []
+
+
+def confirm_chat_windows_closed(max_rounds: int = 3) -> bool:
+    """
+    자동 모드 시작 전에 다른 대화창이 열려 있으면 알려주고 닫을 때까지 기다린다.
+
+    안내문 3번("열려 있는 채팅방/톡게시판 창을 모두 닫아주세요")을 지키지 않은
+    채 시작하면, 방 검색 입력이 그 대화창으로 들어가 모든 방이 "채팅방을 찾지
+    못했습니다"로 끝난다(2026-11-16 실사용 로그 — 7개 방 전부 실패, 겉으로는
+    확인 없이 넘어가는 것처럼 보임). 끝까지 안 닫히면 False.
+    """
+    for _ in range(max_rounds):
+        titles = _open_chat_window_titles()
+        if not titles:
+            return True
+        print("[확인] 아직 열려 있는 카카오톡 대화창이 있습니다. 닫지 않으면 방 검색 입력이")
+        print("       그 창으로 들어가 모든 방이 실패합니다:")
+        for title in titles:
+            print(f"  - {title}")
+        try:
+            input("위 창을 모두 닫은 뒤 Enter를 눌러주세요...")
+        except EOFError:
+            break
+    titles = _open_chat_window_titles()
+    if titles:
+        print(
+            "[ERROR] 대화창이 아직 열려 있어 시작하지 않습니다: " + ", ".join(titles),
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def print_manual_mode_guide() -> None:
     print("=" * 60)
     print("[안내] 반자동(수동 준비) 모드")
@@ -883,6 +929,8 @@ def main(argv: list[str] | None = None) -> int:
         print_manual_mode_guide()
     else:
         print_startup_guide()
+        if not confirm_chat_windows_closed():
+            return 1
     try:
         registry = RoomRegistry.load_authorized(args.registry)
     except RoomRegistryLoadError as exc:

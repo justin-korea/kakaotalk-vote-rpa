@@ -452,10 +452,16 @@ def detail_matches_target_date(
 
 
 def resolve_detail_back_click_pos(panel_hwnd: int) -> tuple[float, float]:
-    """상세 화면 왼쪽 위 뒤로가기(←) 버튼."""
+    """상세 화면 왼쪽 위 뒤로가기(←) 버튼. 좌표 클릭은 제목 줄에 맞는다."""
     pl, pt, pr, pb = win32gui.GetWindowRect(panel_hwnd)
     w, h = max(1, pr - pl), max(1, pb - pt)
     return pl + w * 0.06, pt + h * 0.045
+
+
+# 댓글 영역에서 Tab을 이 횟수만큼 누르면 ← 로 포커스가 간다(2026-11-16 사용자 확인).
+_DETAIL_BACK_TABS = 3
+_VK_TAB = 0x09
+_VK_SPACE = 0x20
 
 
 def click_detail_back_win(
@@ -463,26 +469,36 @@ def click_detail_back_win(
     *,
     pid: Optional[int] = None,
     chat_hwnd: Optional[int] = None,
+    allow_esc: bool = True,
 ) -> bool:
-    """상세 → 목록(또는 이전) 복귀."""
-    from kakaotalk_rpa.ax import click_at, find_kakaotalk_pid, press_shortcut
+    """상세 → 목록. Tab으로 ← 에 포커스를 옮기고 Space로 누른다.
+
+    창 높이의 4.5% 지점 클릭은 제목 줄에 맞아 나가지 못했다(2026-11-16
+    16:13 로그, pos=(947,112)). 키 입력은 톡게시판 셸에 포커스가 있어야 한다.
+    allow_esc=False 이면 상세 OCR이 남아 있어도 Esc를 누르지 않는다.
+    """
+    from kakaotalk_rpa.console import trace
+    from kakaotalk_rpa.platform.win.ax import _ensure_foreground, press_shortcut
     from kakaotalk_rpa.platform.keys import ESCAPE_KEY
+    from kakaotalk_rpa.platform.win.ocr import invalidate
 
-    if chat_hwnd:
-        try:
-            from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
-
-            ensure_chat_window_focused(pid or find_kakaotalk_pid(), chat_hwnd, reposition=False)
-        except Exception:
-            pass
-
-    bx, by = resolve_detail_back_click_pos(panel_hwnd)
-    click_at(bx, by)
+    shell = None
+    if pid:
+        shell = find_talkboard_shell_hwnd(pid, panel_hwnd, chat_hwnd=chat_hwnd)
+    if not shell:
+        shell = _top_level_eva_hwnd(panel_hwnd) or panel_hwnd
+    focused = _ensure_foreground(shell)
+    trace(
+        f"상세 뒤로가기 키 Tab×{_DETAIL_BACK_TABS} Space "
+        f"hwnd={shell} focus={focused}"
+    )
+    for _ in range(_DETAIL_BACK_TABS):
+        press_shortcut(_VK_TAB)
+        time.sleep(0.06)
+    press_shortcut(_VK_SPACE)
     time.sleep(0.45)
-    if vote_detail_open_win(panel_hwnd):
-        click_at(bx, by)
-        time.sleep(0.35)
-    if vote_detail_open_win(panel_hwnd):
+    invalidate(panel_hwnd)
+    if allow_esc and vote_detail_open_win(panel_hwnd):
         press_shortcut(ESCAPE_KEY)
         time.sleep(0.35)
     return not vote_detail_open_win(panel_hwnd)
@@ -1029,6 +1045,22 @@ def ensure_talkboard_vote_tab_win(
         if is_on_vote_tab_win(panel_hwnd):
             trace(f"투표탭 전환 확인됨 ({i + 1}번째 재확인)")
             return True
+
+    # 여기까지 와도 화면이 **분명히 공지 목록**이면(댓글 수 표시가 보임) 클릭이
+    # 먹히지 않은 것이다 — 투표 탭을 한 번만 더 누른다(2026-11-16 실사용
+    # 로그: 4번 방에서 클릭 후 15초가 지나도 공지 목록 그대로여서 방 전체가
+    # 실패). 예전의 "공지 탭을 눌렀다가 돌아오는" 복구와 달리 같은 투표 탭을
+    # 다시 누를 뿐이라 화면이 오가지 않는다. 공지로 확인되지 않는 경우
+    # (로딩 중 등)는 누르지 않고 기존처럼 마지막 확인만 한다.
+    if is_on_notice_tab_win(panel_hwnd):
+        trace("투표탭 클릭 후에도 공지 목록 그대로 → 투표 탭 한 번 더 클릭")
+        click_at(tx, ty)
+        _ocr_invalidate(panel_hwnd)
+        for i in range(3):
+            time.sleep(0.3)
+            if is_on_vote_tab_win(panel_hwnd):
+                trace(f"투표탭 전환 확인됨 (재클릭 후 {i + 1}번째 재확인)")
+                return True
 
     ok = is_on_vote_tab_win(panel_hwnd)
     trace(f"투표탭 전환 {'확인됨(마지막 재확인)' if ok else '실패'}")
