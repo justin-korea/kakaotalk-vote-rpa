@@ -74,10 +74,18 @@ if defined NO_BUILD (
     )
 )
 
+echo [1b] Building Dashboard.exe ...
+python -m PyInstaller Dashboard.spec --noconfirm
+if errorlevel 1 (
+    echo [ERROR] Dashboard build failed -- check PyInstaller output above.
+    exit /b 1
+)
+
 echo [2/4] Preparing deploy folder: !DEPLOY_DIR!
 if exist "!DEPLOY_DIR!" rmdir /s /q "!DEPLOY_DIR!"
 mkdir "!DEPLOY_DIR!"
 copy /y "dist\KakaoVoteExtractor.exe" "!DEPLOY_DIR!\" >nul
+copy /y "dist\Dashboard.exe" "!DEPLOY_DIR!\" >nul
 if errorlevel 1 (
     echo [ERROR] Failed to copy exe
     exit /b 1
@@ -99,6 +107,7 @@ if errorlevel 1 (
 echo.
 echo [DONE] Deployment package ready in !DEPLOY_DIR!
 echo   - !DEPLOY_DIR!\KakaoVoteExtractor.exe
+echo   - !DEPLOY_DIR!\Dashboard.exe
 echo   - !DEPLOY_DIR!\config.yaml (admin_id=!ADMIN_ID!)
 echo   - !DEPLOY_DIR!\rpaNN.bat (double-click: manual mode for vote_id NN)
 echo rooms.json / id_nickname_map.json etc. will be created automatically on first run.

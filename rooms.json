@@ -13,8 +13,12 @@
         ],
         "room_ids": [
           4
+        ],
+        "board_tabs": [
+          "schedule"
         ]
       },
+      "label": "③ 1포방 00~14~22",
       "seq": 1
     },
     {
@@ -30,8 +34,12 @@
         ],
         "room_ids": [
           5
+        ],
+        "board_tabs": [
+          "schedule"
         ]
       },
+      "label": "③ 2포방 00~14~22",
       "seq": 2
     },
     {
@@ -47,8 +55,12 @@
         ],
         "room_ids": [
           6
+        ],
+        "board_tabs": [
+          "schedule"
         ]
       },
+      "label": "③ 3포방 00~14~22",
       "seq": 3
     },
     {
@@ -70,8 +82,14 @@
           10,
           11,
           12
+        ],
+        "board_tabs": [
+          "vote",
+          "vote",
+          "vote"
         ]
       },
+      "label": "④ 2분방① 00~15 15~22",
       "seq": 4
     },
     {
@@ -90,8 +108,13 @@
         "room_ids": [
           2,
           13
+        ],
+        "board_tabs": [
+          "schedule",
+          "schedule"
         ]
       },
+      "label": "⑤ 달달① 5~17~23",
       "seq": 5
     },
     {
@@ -107,8 +130,12 @@
         ],
         "room_ids": [
           3
+        ],
+        "board_tabs": [
+          "vote"
         ]
       },
+      "label": "⑧ 짧은저녁 18~21~23",
       "seq": 6
     },
     {
@@ -124,8 +151,12 @@
         ],
         "room_ids": [
           9
+        ],
+        "board_tabs": [
+          "schedule"
         ]
       },
+      "label": "⑨ 하트방 06~21, 21~23:55",
       "seq": 7
     }
   ]

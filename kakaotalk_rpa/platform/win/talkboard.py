@@ -262,6 +262,28 @@ def _extract_vote_title_dates(texts: Sequence[str]) -> list[str]:
     return dates
 
 
+def _count_board_list_titles(texts: Sequence[str]) -> int:
+    """
+    한 화면에 나란히 있는 일정·투표 카드 제목 수.
+
+    일정 목록은 '11/20 공감1 링크 참여'처럼 날짜가 제목에 있고, 그 아래
+    '2026년 11월 19일 오전 1:00' 같은 기간이 따로 있다. 제목이 두 개 이상이면
+    상세가 아니다. 기간 줄(년·오전·오후)은 제목으로 세지 않는다.
+    """
+    hits = 0
+    for raw in texts:
+        t = raw.strip()
+        if len(t) < 4 or len(t) > 80:
+            continue
+        if any(marker in t for marker in ("오전", "오후", "년", "상세보기", "톡게시판")):
+            continue
+        # 일정 왼쪽 칸은 '11.19'처럼 점으로 찍힌다(2026-11-20 하트방).
+        # 슬래시 제목만 세면 한 줄로 보여 목록이 아니라고 판단하고 클릭을 멈춘다.
+        if _VOTE_TITLE_DATE_RE.search(t) or _BOARD_DOT_DATE_RE.search(t):
+            hits += 1
+    return hits
+
+
 def _count_notice_list_markers(texts: Sequence[str]) -> int:
     """공지 목록 — 행마다 댓글 수가 보이면 히트."""
     hits = 0
@@ -376,7 +398,19 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
     # 스냅샷이 어긋나 "화면엔 상세 문구가 분명히 보이는데 screen은
     # vote_detail이 아님"으로 판정되는 불일치까지 만들었다(2026-07-07 실측 —
     # 로그의 텍스트샘플엔 "이전 덧글 보기"가 뻔히 보이는데 상세 미확인 처리).
-    if _vote_detail_signal_from_texts(texts):
+    # 일정 목록은 참여 배지·'진행 중인 투표'가 없고 제목마다 날짜가 있다.
+    # 제목이 여러 개면 상세가 아닌데, 날짜 하나만 보고 상세로 보면 클릭을
+    # 건너뛴다(2026-11-20 달달방: 목록인 채로 '이미 상세'로 처리됨).
+    # 공지 목록도 제목에 날짜가 있다(하트방 '11/19 하트만 링크는 최대 2개').
+    # 댓글 수가 보이면 공지이므로 여기서 목록(vote_list)으로 바꾸지 않는다.
+    multi_list = (
+        _count_board_list_titles(texts) >= 2
+        and not _texts_have_detail_signal(texts)
+        and feed_kind != "notice"
+    )
+    if multi_list:
+        screen = "vote_list"
+    elif _vote_detail_signal_from_texts(texts):
         screen = "vote_detail"
     elif feed_kind == "vote_list":
         screen = "vote_list"
@@ -392,8 +426,11 @@ def talkboard_screen_state_win(panel_hwnd: int) -> dict:
         "공지" in joined and "진행 중인 투표" not in joined
     ):
         screen = "notice"
-    elif primary_date and vote_status_hits == 0 and not any(
-        m in joined for m in _VOTE_LIST_MARKERS
+    elif (
+        primary_date
+        and _count_board_list_titles(texts) <= 1
+        and vote_status_hits == 0
+        and not any(m in joined for m in _VOTE_LIST_MARKERS)
     ):
         # "이전 댓글 보기" 등 상세 전용 문구를 OCR이 못 읽어 위 분기에 전부
         # 걸리지 않았더라도(2026-07-06 실측: 실제로는 상세 화면에 이미
@@ -433,6 +470,29 @@ def has_network_error_win(panel_hwnd: int) -> bool:
     return any(m in joined for m in _NETWORK_ERROR_MARKERS)
 
 
+def _line_matches_target_date(text: str, target_labels: Sequence[str]) -> bool:
+    """제목에 공감/투표가 없는 일정 상세의 날짜.
+
+    '11/20 하트만 링크는 최대 2개', '2026년 11월 20일 (금)' 둘 다 11/20이다.
+    시간 줄(오전/오후)은 날짜가 아니다.
+    """
+    t = text.strip()
+    if not t or len(t) > 90:
+        return False
+    if "오전" in t or "오후" in t:
+        return False
+    header = ("년" in t and "월" in t) or bool(
+        re.match(r"\d{1,2}\s*[/.]\s*\d{1,2}", t)
+    )
+    if not header:
+        return False
+    m = _VOTE_DATE_IN_TITLE.search(t)
+    if not m:
+        return False
+    label = _normalize_mm_dd(*_vote_date_from_match(m))
+    return any(lbl in label or label in lbl for lbl in target_labels)
+
+
 def detail_matches_target_date(
     panel_hwnd: int,
     target_labels: Sequence[str],
@@ -448,7 +508,11 @@ def detail_matches_target_date(
     for d in state.get("vote_dates") or []:
         if any(lbl in d or d in lbl for lbl in target_labels):
             return True
-    return False
+    # 일정 상세는 제목에 '공감'/'투표'가 없어 primary_date가 비어 있다
+    # (2026-11-20 하트방: 상세는 열렸는데 date=None으로 닫힘).
+    return any(
+        _line_matches_target_date(t, target_labels) for t in _panel_texts(panel_hwnd)
+    )
 
 
 def resolve_detail_back_click_pos(panel_hwnd: int) -> tuple[float, float]:
@@ -567,7 +631,12 @@ def panel_tab_signature_win(panel_hwnd: int, *, pid: int = 0) -> dict:
     }
 
 
-_VOTE_TITLE_DATE_RE = re.compile(r"\d{1,2}/\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일")
+_VOTE_TITLE_DATE_RE = re.compile(
+    r"\d{1,2}/\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일|(?<!\d)\d{1,2}\.\d{1,2}(?!\d)"
+)
+_BOARD_DOT_DATE_RE = re.compile(r"(?<!\d)\d{1,2}\.\d{1,2}(?!\d)")
+_BARE_DATE_RE = re.compile(r"^\d{1,2}\s*[./]\s*\d{1,2}$")
+_SCHEDULE_INHERIT_SKIP = ("하루 종일", "오전", "오후", "년", "~", "상세보기", "톡게시판", "안내", "삭제")
 
 # OCR이 "★"(별표)를 "*"·"十"·"☆" 등 비슷하게 생긴 다른 글자로 읽는 경우가
 # 흔하다(2026-07-07 실사용자 로그 확인 — 같은 방인데 행마다 "*"로도, "十"로도
@@ -718,9 +787,85 @@ def _vote_row_geometry(
     return rows
 
 
+def _schedule_line_date(text: str) -> Optional[str]:
+    """일정 줄의 날짜를 MM/DD로. '11.23'·'11/23'·'11월 23일'. 시간 줄은 제외."""
+    t = text.strip()
+    if not t or any(marker in t for marker in ("오전", "오후", "~")):
+        return None
+    m = re.search(
+        r"(\d{1,2})\s*[./]\s*(\d{1,2})(?!\d)|(\d{1,2})\s*월\s*(\d{1,2})\s*일",
+        t,
+    )
+    if not m:
+        return None
+    month, day = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    return f"{int(month):02d}/{int(day):02d}"
+
+
+def annotate_schedule_list_rows(
+    rows: Sequence[str],
+    title_patterns: Sequence[str] = (),
+) -> list[tuple[int, str]]:
+    """일정 목록에서 누를 제목. (행 번호, 제목) — 위→아래.
+
+    달달 일정은 하루의 첫 줄에만 '11.23 공감1 …'처럼 점 날짜가 있고,
+    같은 날의 '공감2 …'에는 날짜가 없다. 앞에서 본 날짜를 다음 줄에 붙인다.
+    '11.23'만 있는 왼쪽 칸은 제목이 아니다.
+    """
+    carried: Optional[str] = None
+    out: list[tuple[int, str]] = []
+    for index, raw in enumerate(rows):
+        text = raw.strip()
+        if not text:
+            continue
+        label = _schedule_line_date(text)
+        if label and _BARE_DATE_RE.fullmatch(text):
+            carried = label
+            continue
+        passed = is_vote_list_title(text, title_patterns) or is_schedule_date_title(text)
+        if passed:
+            if label:
+                carried = label
+            out.append((index, text))
+            continue
+        if (
+            not carried
+            or not title_patterns
+            or len(text) < 4
+            or len(text) > 80
+            or any(marker in text for marker in _SCHEDULE_INHERIT_SKIP)
+            or not any(
+                _pattern_match_ratio(p, text) >= _TITLE_MATCH_MIN_RATIO
+                for p in title_patterns
+            )
+        ):
+            continue
+        out.append((index, f"{carried} {text}"))
+    return out
+
+
+def is_schedule_date_title(text: str) -> bool:
+    """일정 목록에서 투표 이름 없이 날짜만 있는 제목.
+
+    1·2·3포는 '11/23 월요일 공감', '11월 23일 월요일'처럼 날짜만 있다.
+    달달·하트는 '11.23 공감1'처럼 점을 찍는다.
+    그 아래 '2026년 … 오후 10:00 ~' 기간 줄은 제목이 아니다.
+    """
+    t = text.strip()
+    if len(t) < 4 or len(t) > 40:
+        return False
+    if any(marker in t for marker in ("오전", "오후", "년", "~", "상세보기", "톡게시판")):
+        return False
+    if _BARE_DATE_RE.fullmatch(t):
+        return False
+    return _VOTE_TITLE_DATE_RE.search(t) is not None
+
+
 def list_talkboard_vote_cards_win(
     panel_hwnd: int,
     title_patterns: Sequence[str] = (),
+    *,
+    include_date_only: bool = False,
 ) -> list[tuple[tuple[float, float], str, float]]:
     """
     투표 목록 (click_pos, title, y) — y 작을수록 위(최신).
@@ -739,7 +884,9 @@ def list_talkboard_vote_cards_win(
         ctrl = auto.ControlFromHandle(panel_hwnd)
         if ctrl:
             for el, val in iter_static_text_values(ctrl, max_depth=16):
-                if not is_vote_list_title(val, patterns):
+                if not is_vote_list_title(val, patterns) and not (
+                    include_date_only and is_schedule_date_title(val)
+                ):
                     continue
                 center = element_center(el)
                 if not center:
@@ -776,7 +923,7 @@ def list_talkboard_vote_cards_win(
             else:
                 rows.append([word])
 
-        seen: set[str] = set()
+        prepared: list[tuple[str, float, float]] = []
         for row in rows:
             row.sort(key=lambda word: word.x)
             # 단어 사이에 공백을 넣어 원래 화면의 띄어쓰기를 보존한다 — 이어
@@ -784,27 +931,41 @@ def list_talkboard_vote_cards_win(
             # 이후 패턴/날짜 매칭이 실측 화면과 다르게 동작할 위험이 있다
             # (2026-07-06 사용자 지적: 로그가 띄어쓰기 없이 찍힘).
             text = " ".join(word.text for word in row).strip()
-            # 이슈 70·71에서 실사용자 로그로만 원인을 추적할 수 있었다 —
-            # is_vote_list_title이 왜 이 행을 탈락시켰는지(날짜 형식·별표
-            # 문자 혼동 등) 매번 재현 로그를 따로 요청하는 대신, 원본 OCR
-            # 텍스트와 통과 여부를 그대로 남겨 다음 실행 로그만으로 바로
-            # 확인할 수 있게 한다(2026-07-07 사용자 요청 계열 — trace 진단).
-            passed = is_vote_list_title(text, patterns)
-            from kakaotalk_rpa.console import trace
-
-            trace(f"투표목록_행_원문 text={text!r} 통과={passed}")
-            if not passed:
-                continue
-            if text in seen:
-                continue
-            seen.add(text)
             xs = [word.x for word in row]
             xe = [word.x + word.width for word in row]
             ys = [word.y for word in row]
             ye = [word.y + word.height for word in row]
             cx = (min(xs) + max(xe)) / 2.0
             cy = (min(ys) + max(ye)) / 2.0
-            found.append((text, cx, cy))
+            prepared.append((text, cx, cy))
+
+        # 이슈 70·71에서 실사용자 로그로만 원인을 추적할 수 있었다 —
+        # is_vote_list_title이 왜 이 행을 탈락시켰는지(날짜 형식·별표
+        # 문자 혼동 등) 매번 재현 로그를 따로 요청하는 대신, 원본 OCR
+        # 텍스트와 통과 여부를 그대로 남겨 다음 실행 로그만으로 바로
+        # 확인할 수 있게 한다(2026-07-07 사용자 요청 계열 — trace 진단).
+        from kakaotalk_rpa.console import trace
+
+        if include_date_only:
+            accepted = dict(
+                annotate_schedule_list_rows([text for text, _cx, _cy in prepared], patterns)
+            )
+        else:
+            accepted = {}
+        seen: set[str] = set()
+        for index, (text, cx, cy) in enumerate(prepared):
+            if include_date_only:
+                title = accepted.get(index)
+                passed = title is not None
+            else:
+                title = text
+                passed = is_vote_list_title(text, patterns)
+            extra = f" 제목={title!r}" if passed and title != text else ""
+            trace(f"투표목록_행_원문 text={text!r} 통과={passed}{extra}")
+            if not passed or not title or title in seen:
+                continue
+            seen.add(title)
+            found.append((title, cx, cy))
 
     if not found:
         for i, (cx, cy) in enumerate(_vote_row_geometry(panel_hwnd)):
@@ -1067,6 +1228,103 @@ def ensure_talkboard_vote_tab_win(
     return ok
 
 
+def notice_feed_blocks_schedule_list(texts: Sequence[str]) -> bool:
+    """공지 목록의 날짜 제목을 일정 카드로 보지 않는다.
+
+    하트방 공지 제목은 '11/19 하트만 링크는 최대 2개'라 일정 패턴('최대 2개')과
+    그대로 맞는다. 덧글 수가 보이면 아직 공지이므로 일정 탭을 눌러야 한다
+    (2026-11-20 17:01: 공지만 읽고 '이미 목록'으로 종료).
+    """
+    if infer_feed_list_kind(texts) == "notice":
+        return True
+    joined = " ".join(texts)
+    return "📢" in joined or "명 읽음" in joined
+
+
+def _schedule_cards_visible(panel_hwnd: int, title_patterns: Sequence[str]) -> bool:
+    """일정 목록에서 날짜+패턴이 맞는 카드가 보이는지. 좌표 추정 행은 제외."""
+    if notice_feed_blocks_schedule_list(_panel_texts(panel_hwnd)):
+        return False
+    cards = list_talkboard_vote_cards_win(
+        panel_hwnd, title_patterns, include_date_only=True
+    )
+    return any(not str(title).startswith("__row_") for _pos, title, _y in cards)
+
+
+def _feed_texts_look_like_notice(texts: Sequence[str]) -> bool:
+    return notice_feed_blocks_schedule_list(texts)
+
+
+def _feed_texts_look_like_schedule(texts: Sequence[str]) -> bool:
+    joined = re.sub(r"\s+", "", " ".join(texts))
+    return any(marker in joined for marker in ("참석", "불참", "미정"))
+
+
+def ensure_talkboard_schedule_tab_win(
+    pid: int,
+    panel_hwnd: int,
+    *,
+    title_patterns: Sequence[str] = (),
+    chat_hwnd: Optional[int] = None,
+) -> bool:
+    """일정 탭으로 전환. 댓글 화면 판별은 투표 상세와 같고, 목록 마커만 다르다."""
+    from kakaotalk_rpa.ax import activate_app, click_at, move_mouse
+    from kakaotalk_rpa.console import trace
+    from kakaotalk_rpa.platform.win.ocr import invalidate as _ocr_invalidate
+
+    if chat_hwnd:
+        try:
+            from kakaotalk_rpa.platform.win.chat_window import ensure_chat_window_focused
+
+            ensure_chat_window_focused(pid, chat_hwnd, reposition=False)
+        except Exception:
+            pass
+    else:
+        activate_app(pid)
+
+    if vote_detail_open_win(panel_hwnd):
+        click_detail_back_win(
+            panel_hwnd, pid=pid, chat_hwnd=chat_hwnd, allow_esc=False
+        )
+
+    if _schedule_cards_visible(panel_hwnd, title_patterns):
+        trace("일정탭 이미 목록")
+        return True
+
+    tx, ty, src = resolve_schedule_tab_click_pos(
+        panel_hwnd, chat_hwnd=chat_hwnd, pid=pid
+    )
+    trace(f"일정탭 클릭 시도 pos=({tx:.0f},{ty:.0f}) source={src}")
+    move_mouse(tx, ty)
+    time.sleep(0.15)
+    click_at(tx, ty)
+    _ocr_invalidate(panel_hwnd)
+
+    for i in range(3):
+        time.sleep(0.1)
+        if _schedule_cards_visible(panel_hwnd, title_patterns):
+            trace(f"일정탭 전환 확인됨 ({i + 1}번째 재확인)")
+            return True
+
+    texts = _panel_texts(panel_hwnd)
+    if _feed_texts_look_like_notice(texts) and not _feed_texts_look_like_schedule(texts):
+        trace("일정탭 클릭 후에도 공지 목록 그대로 → 일정 탭 한 번 더 클릭")
+        click_at(tx, ty)
+        _ocr_invalidate(panel_hwnd)
+        for i in range(3):
+            time.sleep(0.3)
+            if _schedule_cards_visible(panel_hwnd, title_patterns):
+                trace(f"일정탭 전환 확인됨 (재클릭 후 {i + 1}번째 재확인)")
+                return True
+        texts = _panel_texts(panel_hwnd)
+        if _feed_texts_look_like_notice(texts) and not _feed_texts_look_like_schedule(texts):
+            trace("일정탭 전환 실패")
+            return False
+
+    trace("일정탭 전환 확인됨(목록 문구는 댓글 수 위주)")
+    return True
+
+
 def is_talkboard_open(pid: int, *, chat_hwnd: Optional[int] = None) -> bool:
     """해당 채팅창에 톡게시판 패널이 열려 있는지."""
     panel = find_talkboard_panel(pid, chat_hwnd=chat_hwnd)
@@ -1245,6 +1503,7 @@ def click_talkboard_vote_title_win(
     target_date_labels: Sequence[str] = (),
     row_index: Optional[int] = None,
     click_pos: Optional[tuple[float, float]] = None,
+    board_tab: str = "vote",
 ) -> dict:
     """톡게시판 목록에서 투표 클릭 → 상세 진입 (날짜 검증·뒤로가기 재시도)."""
     from kakaotalk_rpa.ax import activate_app, click_at
@@ -1280,9 +1539,12 @@ def click_talkboard_vote_title_win(
             "opened": False,
         }
 
-    ensure_talkboard_vote_tab_win(
-        pid, panel.hwnd, chat_hwnd=_session_chat_hwnd
-    )
+    # 일정 탭은 이미 목록이다. 여기서 투표 탭을 누르면 방금 연 일정에서 나간다.
+    schedule = board_tab == "schedule"
+    if not schedule:
+        ensure_talkboard_vote_tab_win(
+            pid, panel.hwnd, chat_hwnd=_session_chat_hwnd
+        )
     time.sleep(0.35)
 
     panel = find_talkboard_panel(pid, chat_hwnd=_session_chat_hwnd) or panel
@@ -1295,7 +1557,9 @@ def click_talkboard_vote_title_win(
             "opened": False,
         }
 
-    if is_on_notice_tab_win(panel.hwnd) or not is_on_vote_tab_win(panel.hwnd):
+    if not schedule and (
+        is_on_notice_tab_win(panel.hwnd) or not is_on_vote_tab_win(panel.hwnd)
+    ):
         return {
             "ok": False,
             "channel": "mouse",
@@ -1492,9 +1756,17 @@ def click_talkboard_vote_title_win(
                 click_detail_back_win(
                     panel.hwnd, pid=pid, chat_hwnd=_session_chat_hwnd
                 )
-                ensure_talkboard_vote_tab_win(
-                    pid, panel.hwnd, chat_hwnd=_session_chat_hwnd
-                )
+                if schedule:
+                    ensure_talkboard_schedule_tab_win(
+                        pid,
+                        panel.hwnd,
+                        title_patterns=title_patterns,
+                        chat_hwnd=_session_chat_hwnd,
+                    )
+                else:
+                    ensure_talkboard_vote_tab_win(
+                        pid, panel.hwnd, chat_hwnd=_session_chat_hwnd
+                    )
                 time.sleep(0.35)
                 last_detail = {
                     "ok": False,
@@ -1614,6 +1886,63 @@ def resolve_vote_tab_click_pos(
         x, y = DEFAULT_VOTE_TAB_PIXEL.to_screen(layout_rect)
         return x, y, "default_shell_px"
     return pos[0], pos[1], "calibrated_px"
+
+
+def resolve_schedule_tab_click_pos(
+    panel_hwnd: int,
+    *,
+    chat_hwnd: Optional[int] = None,
+    pid: int = 0,
+) -> tuple[float, float, str]:
+    """일정 탭(공지 다음, 투표 앞) 클릭 좌표."""
+    try:
+        layout_rect = _talkboard_tab_layout_rect(
+            panel_hwnd, pid=pid, chat_hwnd=chat_hwnd
+        )
+    except Exception:
+        layout_rect = (0, 0, 1, 1)
+
+    shell = None
+    try:
+        from kakaotalk_rpa.platform.win.ocr import find_label_pos
+
+        if pid:
+            shell = find_talkboard_shell_hwnd(pid, panel_hwnd, chat_hwnd=chat_hwnd)
+        if not shell:
+            shell = _top_level_eva_hwnd(panel_hwnd) or panel_hwnd
+        ocr_pos = find_label_pos(shell, "일정", y_max_frac=0.15)
+        if ocr_pos:
+            _remember_tab_pos("일정", ocr_pos, layout_rect)
+            return ocr_pos[0], ocr_pos[1], "ocr_label"
+        notice = find_label_pos(shell, "공지", y_max_frac=0.15)
+        vote = find_label_pos(shell, "투표", y_max_frac=0.15)
+        if notice and vote and vote[0] > notice[0]:
+            pos = ((notice[0] + vote[0]) / 2.0, (notice[1] + vote[1]) / 2.0)
+            _remember_tab_pos("일정", pos, layout_rect)
+            return pos[0], pos[1], "between_notice_vote"
+        quiz = find_label_pos(shell, "퀴즈", y_max_frac=0.15)
+        if notice and quiz and quiz[0] > notice[0]:
+            pos = (
+                notice[0] + (quiz[0] - notice[0]) / 3.0,
+                (notice[1] + quiz[1]) / 2.0,
+            )
+            _remember_tab_pos("일정", pos, layout_rect)
+            return pos[0], pos[1], "ocr_interpolated"
+    except Exception:
+        pass
+
+    recalled = _recall_tab_pos("일정", layout_rect)
+    if recalled:
+        return recalled[0], recalled[1], "remembered_pos"
+
+    from kakaotalk_rpa.platform.win.layout import DEFAULT_VOTE_TAB_PIXEL
+
+    # 투표 탭 기본 x(312)에서 탭 한 칸(약 125px) 왼쪽이 일정이다.
+    return (
+        layout_rect[0] + DEFAULT_VOTE_TAB_PIXEL.x_px - 125.0,
+        layout_rect[1] + DEFAULT_VOTE_TAB_PIXEL.y_px,
+        "default_shell_px",
+    )
 
 
 def _has_window_ancestor(hwnd: int, ancestor: int, *, depth: int = 12) -> bool:

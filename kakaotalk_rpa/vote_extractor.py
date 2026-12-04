@@ -664,11 +664,16 @@ def extract_all_rooms_manual(
             )
 
             print(f"\n=== {room.name} ===")
+            tab_name = (
+                "일정 탭"
+                if settings.board_tab_for_index(idx - 1) == "schedule"
+                else "투표 탭"
+            )
             if pattern:
                 label = f"{pattern} ({idx}/{len(patterns)})" if multi else pattern
                 if end_time_str:
                     label += f" [종료 {end_time_str}]"
-                print(f"[vote] 준비할 패턴: {label}")
+                print(f"[vote] 준비할 패턴: {label} ({tab_name})")
             if end_time_str and prior_urls:
                 # 종료 전에 이미 한 번 이상 추출해 URL을 확보해둔 상태에서
                 # 다시 준비하는 경우(2026-07-08 사용자 지적) — 이전과 똑같이
@@ -680,8 +685,9 @@ def extract_all_rooms_manual(
                 # 바꾼다.
                 print(
                     f"[수동 준비] 이미 URL {len(prior_urls)}개를 확보해둔 상태입니다 — "
-                    "맨 위로 스크롤할 필요 없이, 이 방을 열고 → 톡게시판 → 투표 탭 → "
-                    "해당 투표 상세로 진입해서 **최근 댓글(맨 아래)**까지만 스크롤한 뒤 "
+                    "맨 위로 스크롤할 필요 없이, 이 방을 열고 → 톡게시판 → "
+                    f"{tab_name} → "
+                    "해당 글 상세로 진입해서 **최근 댓글(맨 아래)**까지만 스크롤한 뒤 "
                     "Enter를 눌러주세요. 새로 달린 댓글만 이어서 추출하고 이미 확보한 "
                     "URL과 합칩니다."
                 )
@@ -693,7 +699,8 @@ def extract_all_rooms_manual(
                     )
             else:
                 print(
-                    "[수동 준비] 이 방을 열고 → 톡게시판 → 투표 탭 → 해당 투표 상세로 "
+                    "[수동 준비] 이 방을 열고 → 톡게시판 → "
+                    f"{tab_name} → 해당 글 상세로 "
                     "진입 → \"이전 댓글 보기\"를 끝까지 눌러 전체 로드 → 맨 위(첫 댓글)로 "
                     "스크롤한 뒤, 준비가 끝나면 Enter를 눌러주세요."
                 )

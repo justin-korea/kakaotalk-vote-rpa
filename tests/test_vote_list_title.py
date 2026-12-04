@@ -19,6 +19,8 @@ class VoteListTitleTest(unittest.TestCase):
     def test_existing_behaviour_unchanged(self):
         self.assertTrue(is_vote_list_title("07/08 수요일 공감&투표", ["공감&투표"]))
         self.assertTrue(is_vote_list_title("07/08 수요일 공감&투표"))
+        self.assertTrue(is_vote_list_title("11.23 공감1 림크 들리기", ["공감1", "공감2"]))
+        self.assertFalse(is_vote_list_title("공감2 링크 들리기", ["공감1", "공감2"]))
         # 패턴 없이는 지금처럼 '공감'/'투표'가 있어야 한다
         self.assertFalse(is_vote_list_title("11월15일 블로그 포스팅 클립 티스 가능"))
 
@@ -95,6 +97,103 @@ class DetailDateTest(unittest.TestCase):
         self.assertEqual(_extract_vote_title_dates(texts), ["11/15"])
         self.assertEqual(_extract_vote_title_dates(["7월 7일 공감 투표"]), ["07/07"])
         self.assertEqual(_extract_vote_title_dates(["07/10 금요일 공감&투표"]), ["07/10"])
+
+
+class ScheduleListIsNotDetailTest(unittest.TestCase):
+    """일정 목록은 제목이 여러 개라 상세로 보면 클릭을 건너뛴다."""
+
+    ROWS = [
+        "11.19 11/20 공감1 링크 참여",
+        "목요일 2026년 11월 19일 (목) 오전 1:00 ~",
+        "2026년 11월 20일 (금) 오후 11:00",
+        "11/20 공감2 링크 참여",
+        "11/19 공감1 링크 참여",
+        "오후 7:00 ~ 오후 11:00",
+    ]
+
+    def test_several_titles_count_as_a_list(self):
+        from kakaotalk_rpa.platform.win.talkboard import _count_board_list_titles
+
+        self.assertGreaterEqual(_count_board_list_titles(self.ROWS), 2)
+        # 하트 일정: 왼쪽 칸은 '11.19', 제목 줄만 '11/20'으로 읽힌다.
+        self.assertGreaterEqual(
+            _count_board_list_titles(
+                [
+                    "11.19",
+                    "목요일 오전 6:00 ~ 오후 11:55",
+                    "11.20 11/20 하트만 링크는 2개",
+                    "오전 6:00 ~ 오후 11:55",
+                ]
+            ),
+            2,
+        )
+        self.assertEqual(
+            _count_board_list_titles(
+                [
+                    "2026년 11월 19일 (목) 오전 1:00 ~",
+                    "오후 7:00 ~ 오후 11:00",
+                ]
+            ),
+            0,
+        )
+
+    def test_notice_rows_with_dates_still_count_as_titles(self):
+        # 하트방 공지에도 날짜 제목이 있다. 댓글 수와 함께 있으면 공지다.
+        from kakaotalk_rpa.platform.win.talkboard import (
+            infer_feed_list_kind,
+            notice_feed_blocks_schedule_list,
+        )
+
+        texts = [
+            "11/19 하트만 링크는 최대 2개",
+            "11월 19일 오전 12:11 • 방장 • 덧글 1",
+            "11/18 하트만 링크는 최대 2개",
+            "11월 18일 오전 12.13 • 방장 • 덧글 131",
+        ]
+        self.assertEqual(infer_feed_list_kind(texts), "notice")
+        self.assertTrue(notice_feed_blocks_schedule_list(texts))
+
+    def test_schedule_titles_without_comments_are_not_a_notice(self):
+        from kakaotalk_rpa.platform.win.talkboard import (
+            notice_feed_blocks_schedule_list,
+        )
+
+        texts = [
+            "11/20 하트만 링크는 최대 2개",
+            "2026년 11월 20일 (금) 오전 6:00 ~",
+            "11/19 하트만 링크는 최대 2개",
+            "오후 9:00 ~ 오후 11:55",
+        ]
+        self.assertFalse(notice_feed_blocks_schedule_list(texts))
+
+    def test_schedule_detail_date_without_vote_word(self):
+        from kakaotalk_rpa.platform.win.talkboard import _line_matches_target_date
+
+        labels = ("11/20",)
+        self.assertTrue(
+            _line_matches_target_date("11/20 하트만 밍크는 2개", labels)
+        )
+        self.assertTrue(
+            _line_matches_target_date("2026년 11월 20일 (금)", labels)
+        )
+        self.assertFalse(
+            _line_matches_target_date("오전 6:00 ~ 오후 11:55", labels)
+        )
+        self.assertFalse(
+            _line_matches_target_date("11/19 하트만 링크는 최대 2개", labels)
+        )
+
+    def test_schedule_date_only_rows(self):
+        from kakaotalk_rpa.platform.win.talkboard import is_schedule_date_title
+
+        self.assertTrue(is_schedule_date_title("11/23 월요일 공감"))
+        self.assertTrue(is_schedule_date_title("11월 23일 월요일"))
+        self.assertTrue(is_schedule_date_title("11.23 공감1 링크 올리기"))
+        self.assertFalse(is_schedule_date_title("11.23"))
+        self.assertFalse(is_schedule_date_title("하루 종일"))
+        self.assertFalse(
+            is_schedule_date_title("2026년 11월 23일 (월) 오후 10:00 ~")
+        )
 
 
 if __name__ == "__main__":

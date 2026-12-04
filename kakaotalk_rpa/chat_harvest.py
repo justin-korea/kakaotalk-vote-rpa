@@ -841,10 +841,18 @@ def _dismiss_network_error_win(pid: int, panel_hwnd: int) -> bool:
     return True
 
 
-def _click_talkboard_vote_tab_win(pid: int, panel: Any, before: dict) -> Optional[dict]:
-    """Windows: 투표 탭 마우스 이동·클릭 + 공지/투표 탭 검증."""
+def _click_talkboard_vote_tab_win(
+    pid: int,
+    panel: Any,
+    before: dict,
+    *,
+    board_tab: str = "vote",
+    title_patterns: Sequence[str] = (),
+) -> Optional[dict]:
+    """Windows: 투표 또는 일정 탭 마우스 이동·클릭 + 화면 검증."""
     from kakaotalk_rpa.platform.win.ax import HwndElement
     from kakaotalk_rpa.platform.win.talkboard import (
+        ensure_talkboard_schedule_tab_win,
         ensure_talkboard_vote_tab_win,
         is_on_vote_tab_win,
     )
@@ -861,13 +869,23 @@ def _click_talkboard_vote_tab_win(pid: int, panel: Any, before: dict) -> Optiona
         chat_hwnd = _chat_hwnd_for_panel(panel.hwnd)
 
     before = _panel_tab_signature(pid)
-    switched = ensure_talkboard_vote_tab_win(pid, panel.hwnd, chat_hwnd=chat_hwnd)
-    verified = switched and is_on_vote_tab_win(
-        panel.hwnd, pid=pid, chat_hwnd=chat_hwnd
-    )
-    source = "mouse_vote_tab"
+    schedule = board_tab == "schedule"
+    if schedule:
+        switched = ensure_talkboard_schedule_tab_win(
+            pid,
+            panel.hwnd,
+            title_patterns=title_patterns,
+            chat_hwnd=chat_hwnd,
+        )
+        verified = bool(switched)
+    else:
+        switched = ensure_talkboard_vote_tab_win(pid, panel.hwnd, chat_hwnd=chat_hwnd)
+        verified = switched and is_on_vote_tab_win(
+            panel.hwnd, pid=pid, chat_hwnd=chat_hwnd
+        )
+    source = "mouse_schedule_tab" if schedule else "mouse_vote_tab"
     tx, ty = 0.0, 0.0
-    resolved = resolve_vote_tab_pos(pid)
+    resolved = None if schedule else resolve_vote_tab_pos(pid)
     if resolved:
         tx, ty, source = resolved
 
@@ -876,7 +894,7 @@ def _click_talkboard_vote_tab_win(pid: int, panel: Any, before: dict) -> Optiona
     # 쌓여 과도하게 느려진다(2026-07-06 사용자 지적: 톡게시판 진입~투표 상세
     # 진입까지 2분 소요). 실패 원인이 네트워크 오류 알림일 때만 한 번 더
     # 확인하고 재시도한다 — 그 외에는 바로 실패로 보고한다.
-    if not verified and _dismiss_network_error_win(pid, panel.hwnd):
+    if not verified and not schedule and _dismiss_network_error_win(pid, panel.hwnd):
         _reload_vote_list_by_tab_nudge(pid)
         switched = ensure_talkboard_vote_tab_win(pid, panel.hwnd, chat_hwnd=chat_hwnd)
         verified = switched and is_on_vote_tab_win(
@@ -888,9 +906,9 @@ def _click_talkboard_vote_tab_win(pid: int, panel: Any, before: dict) -> Optiona
     return {
         "method": f"win_mouse_{source}",
         "channel": CHANNEL_MOUSE,
-        "label": "투표",
+        "label": "일정" if schedule else "투표",
         "pos": (tx, ty),
-        "index": 3,
+        "index": 2 if schedule else 3,
         "verified": verified,
         "before": {
             "notice_hits": before.get("notice_hits", 0),
@@ -904,7 +922,9 @@ def _click_talkboard_vote_tab_win(pid: int, panel: Any, before: dict) -> Optiona
             "screen": after.get("screen"),
             "on_vote_tab": after.get("on_vote_tab"),
         },
-        "error": None if verified else "투표 탭 클릭 후 검증 실패 (공지 탭?)",
+        "error": None
+        if verified
+        else ("일정 탭 클릭 후 검증 실패 (공지 탭?)" if schedule else "투표 탭 클릭 후 검증 실패 (공지 탭?)"),
     }
 
 
@@ -1087,7 +1107,12 @@ def _find_talkboard_tab_label(
     return best[0], best[1]
 
 
-def _click_talkboard_vote_tab(pid: int) -> dict:
+def _click_talkboard_vote_tab(
+    pid: int,
+    *,
+    board_tab: str = "vote",
+    title_patterns: Sequence[str] = (),
+) -> dict:
     """
     톡게시판 기본 탭은 공지. 투표는 3번째 탭.
     1순위: AX '투표' 탭 라벨 클릭
@@ -1131,7 +1156,13 @@ def _click_talkboard_vote_tab(pid: int) -> dict:
     from kakaotalk_rpa.platform.loader import current_platform
 
     if current_platform() == "win":
-        win_info = _click_talkboard_vote_tab_win(pid, panel, before)
+        win_info = _click_talkboard_vote_tab_win(
+            pid,
+            panel,
+            before,
+            board_tab=board_tab,
+            title_patterns=title_patterns,
+        )
         if win_info is not None:
             return win_info
         return {
@@ -2175,6 +2206,8 @@ def open_talkboard_vote_tab(
     *,
     click_vote_tab: bool = True,
     board: Optional[dict] = None,
+    board_tab: str = "vote",
+    title_patterns: Sequence[str] = (),
 ) -> dict:
     """
     STEP 3~5 — 톡게시판(공지) 진입 후 (선택) 투표 탭.
@@ -2202,7 +2235,9 @@ def open_talkboard_vote_tab(
     menu_info = board.get("menu") or {"pos": (0.0, 0.0)}
     title = board.get("window_title") or room_name
 
-    tab_info = _click_talkboard_vote_tab(pid)
+    tab_info = _click_talkboard_vote_tab(
+        pid, board_tab=board_tab, title_patterns=title_patterns
+    )
     # 클릭 시도만으로는 OK 아님 — 화면이 투표 목록으로 바뀌었는지 검증
     tab_ok = bool(tab_info.get("verified"))
     after = tab_info.get("after") or {}
@@ -2217,7 +2252,7 @@ def open_talkboard_vote_tab(
         tab_info.get("channel") or _channel_from_click_method(tab_info.get("method", "")),
         (
             f"method={tab_info.get('method')} pos={tab_info.get('pos')} "
-            f"(상단 3번째 탭) 검증="
+            f"(탭={tab_info.get('label') or '투표'}) 검증="
             f"공지마커 {before.get('notice_hits')}→{after.get('notice_hits')}, "
             f"투표제목 {before.get('vote_count')}→{after.get('vote_count')}"
             + refresh_note
@@ -2232,8 +2267,13 @@ def open_talkboard_vote_tab(
             tab_info.get("error") or "UIA 검증 실패 — 클릭은 계속 진행",
         )
 
-    panel_votes = [t for _e, t, _y in list_talkboard_votes(pid, title_patterns=())]
-    if not panel_votes:
+    # 일정 제목에는 '공감'/'투표'가 없다(하트방 '11/20 하트만 링크는 최대 2개').
+    # 패턴 없이 읽으면 목록이 빈 것으로 보고 탭을 좌우로 옮겨 일정에서 벗어난다.
+    lookup_patterns: Sequence[str] = tuple(title_patterns)
+    panel_votes = [
+        t for _e, t, _y in list_talkboard_votes(pid, title_patterns=lookup_patterns)
+    ]
+    if not panel_votes and not lookup_patterns:
         panel_votes = [
             t
             for _e, t, _y in list_talkboard_votes(
@@ -2246,8 +2286,9 @@ def open_talkboard_vote_tab(
     if not panel_votes and sig_titles:
         panel_votes = list(sig_titles)
 
-    # 탭은 맞는데 목록만 비면(네트워크) 한 번 더 대기·탭 새로고침
-    if not panel_votes:
+    # 탭은 맞는데 목록만 비면(네트워크) 한 번 더 대기·탭 새로고침.
+    # 일정 탭에서 왼쪽 키는 공지로 돌아가므로 여기서는 누르지 않는다.
+    if not panel_votes and board_tab != "schedule":
         waited = _wait_vote_list(pid)
         log.add(
             "투표_목록_새로고침",
@@ -2264,10 +2305,13 @@ def open_talkboard_vote_tab(
             panel_votes = list(waited["signature"].get("vote_titles") or [])
             if not panel_votes:
                 panel_votes = [
-                    t for _e, t, _y in list_talkboard_votes(pid, title_patterns=())
+                    t
+                    for _e, t, _y in list_talkboard_votes(
+                        pid, title_patterns=lookup_patterns
+                    )
                 ]
 
-    geo_cards = list_talkboard_votes(pid, title_patterns=())
+    geo_cards = list_talkboard_votes(pid, title_patterns=lookup_patterns)
     has_geo = any(str(t).startswith("__row_") for _e, t, _y in geo_cards)
     list_ok = bool(panel_votes) or has_geo
     log.add(
@@ -2406,28 +2450,56 @@ def list_vote_cards(
 
 
 _VOTE_TITLE_DATE_RE = re.compile(
-    r"(\d{1,2})\s*/\s*(\d{1,2})|(\d{1,2})\s*월\s*(\d{1,2})(?!\d)"
+    r"(\d{1,2})\s*/\s*(\d{1,2})"
+    r"|(\d{1,2})\s*월\s*(\d{1,2})(?!\d)"
+    r"|(?<!\d)(\d{1,2})\s*\.\s*(\d{1,2})(?!\d)"
 )
 
 
 def _vote_title_date(title: str) -> Optional[str]:
-    """투표 제목의 날짜를 "MM/DD"로 — "11/15 …"·"11월 15일 …" 둘 다. 없으면 None."""
+    """투표 제목의 날짜를 "MM/DD"로. "11/15"·"11월 15일"·"11.15". 없으면 None."""
     m = _VOTE_TITLE_DATE_RE.search(title or "")
     if not m:
         return None
-    month, day = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    month, day = next(
+        (m.group(i), m.group(i + 1)) for i in (1, 3, 5) if m.group(i)
+    )
     return f"{int(month):02d}/{int(day):02d}"
+
+
+def _title_has_target_date(title: str, date_labels: Sequence[str]) -> bool:
+    """'11/23'과 '11월 23일'을 같은 날로 본다."""
+    if any(lbl in (title or "") for lbl in date_labels):
+        return True
+    found = _vote_title_date(title)
+    if not found:
+        return False
+
+    def key(label: str) -> str:
+        m = re.match(r"(\d{1,2})/(\d{1,2})$", label.strip())
+        if not m:
+            return label.strip()
+        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}"
+
+    found_key = key(found)
+    return any(key(lbl) == found_key for lbl in date_labels)
 
 
 def select_vote_cards(
     cards: List[tuple[Any, str, float]],
     settings: VoteSettings,
+    *,
+    newest_at_bottom: bool = False,
 ) -> List[tuple[Any, str]]:
     """
-    패턴·개수 규칙으로 대상 투표 선정. cards 는 이미 최근(상단) 순.
+    패턴·개수 규칙으로 대상 투표 선정. cards 는 화면 위→아래 순.
+    투표 탭은 위가 최신이다. 일정 탭은 아래가 최신이라 newest_at_bottom 을 켠다.
     title_patterns 가 여러 개면 패턴마다 최신 1개씩 (공감1·공감2 등).
     """
     if cards and str(cards[0][1]).startswith("__row_"):
+        if newest_at_bottom:
+            el, title, _y = cards[-1]
+            return [(el, title)]
         idx = settings.effective_row_index()
         if idx < len(cards):
             el, title, _y = cards[idx]
@@ -2445,12 +2517,19 @@ def select_vote_cards(
     date_labels = settings.target_date_labels()
     if date_labels and settings.effective_count() == 1:
         patterns = settings.title_patterns
-        for el, title, _y in cards:
-            if not any(lbl in title for lbl in date_labels):
+        ordered = list(reversed(cards)) if newest_at_bottom else cards
+        date_only = None
+        for el, title, _y in ordered:
+            if not _title_has_target_date(title, date_labels):
                 continue
             if patterns and not _matches_patterns(title, patterns):
+                # 1·2·3포 일정은 '11월 23일 월요일'처럼 이름 없이 날짜만 있다.
+                if newest_at_bottom and date_only is None:
+                    date_only = (el, title)
                 continue
             return [(el, title)]
+        if date_only is not None:
+            return [date_only]
 
     patterns = settings.title_patterns
     if not patterns:
@@ -2590,6 +2669,8 @@ def _ensure_on_vote_list(
     title_patterns: Sequence[str],
     log: StepLog,
     prefix: str,
+    *,
+    board_tab: str = "vote",
 ) -> bool:
     """다음 투표 클릭 전 목록 화면 보장.
 
@@ -2636,20 +2717,34 @@ def _ensure_on_vote_list(
                 screen = ""
         # 공지 탭에 있을 때만 투표 탭을 누른다. 상세 헤더의 '상세보기' 글자를
         # 투표 탭 좌표로 찍으면 목록으로 돌아가지 않는다(2026-11-16 16:01 로그).
-        if screen == "notice" and hwnd:
-            trace(f"{prefix} 톡게시판은 공지 탭 — 닫지 않고 투표 탭만 누름")
-            from kakaotalk_rpa.platform.win.talkboard import (
-                ensure_talkboard_vote_tab_win,
-            )
+        # 일정 탭 방은 댓글 수 때문에 공지로 보여도 일정 탭을 다시 누른다.
+        if hwnd and (board_tab == "schedule" or screen == "notice"):
+            tab_name = "일정" if board_tab == "schedule" else "투표"
+            trace(f"{prefix} 톡게시판 목록이 아님 — 닫지 않고 {tab_name} 탭만 누름")
+            if board_tab == "schedule":
+                from kakaotalk_rpa.platform.win.talkboard import (
+                    ensure_talkboard_schedule_tab_win,
+                )
 
-            ensure_talkboard_vote_tab_win(pid, hwnd, chat_hwnd=_session_chat_hwnd)
+                ensure_talkboard_schedule_tab_win(
+                    pid,
+                    hwnd,
+                    title_patterns=title_patterns,
+                    chat_hwnd=_session_chat_hwnd,
+                )
+            else:
+                from kakaotalk_rpa.platform.win.talkboard import (
+                    ensure_talkboard_vote_tab_win,
+                )
+
+                ensure_talkboard_vote_tab_win(pid, hwnd, chat_hwnd=_session_chat_hwnd)
             _invalidate_talkboard_ocr(pid)
             if _is_vote_list_visible(pid, title_patterns):
                 log.add(
                     f"{prefix}_목록_유지",
                     True,
                     CHANNEL_LOGIC,
-                    "공지 탭에서 투표 탭으로 목록 확인",
+                    f"{tab_name} 탭에서 목록 확인",
                 )
                 return True
         log.add(
@@ -2660,14 +2755,20 @@ def _ensure_on_vote_list(
         )
         return False
 
-    board = open_talkboard_vote_tab(pid, room_name)
+    board = open_talkboard_vote_tab(
+        pid,
+        room_name,
+        board_tab=board_tab,
+        title_patterns=title_patterns,
+    )
     log.entries.extend(board.get("steps") or [])
     ok = board.get("status") == "ok" and _is_vote_list_visible(pid, title_patterns)
+    tab_name = "일정탭" if board_tab == "schedule" else "투표탭"
     log.add(
         f"{prefix}_목록_재진입",
         ok,
         CHANNEL_LOGIC,
-        "톡게시판·투표탭 재오픈" if ok else (board.get("error") or "목록 미표시"),
+        f"톡게시판·{tab_name} 재오픈" if ok else (board.get("error") or "목록 미표시"),
     )
     return ok
 
@@ -3255,6 +3356,7 @@ def load_comments_and_harvest_urls_via_click(
     from kakaotalk_rpa.platform.win.link_resolver import (
         close_window,
         click_link_and_resolve_url,
+        open_comment_link_at,
         open_dedicated_browser_window,
     )
     from kakaotalk_rpa.platform.win.ocr import (
@@ -3738,7 +3840,7 @@ def load_comments_and_harvest_urls_via_click(
                             resolved = click_link_and_resolve_url(
                                 pos,
                                 bh,
-                                click_fn=click_at,
+                                click_fn=open_comment_link_at,
                                 timeout=click_timeout,
                                 expect_transient_redirect=force_click,
                             )
@@ -4391,6 +4493,7 @@ def list_talkboard_votes(
     pid: int,
     *,
     title_patterns: Sequence[str],
+    include_date_only: bool = False,
 ) -> List[tuple[Any, str, float]]:
     """톡게시판 패널의 투표 제목 목록. y 큰 쪽 = 아래 = 최근."""
     from kakaotalk_rpa.ax import _parse_ax_point, _parse_ax_size
@@ -4409,9 +4512,20 @@ def list_talkboard_votes(
         )
 
         if not is_on_vote_tab_win(panel.hwnd, pid=pid):
-            return []
+            # 하트 일정은 제목에 '공감'/'투표'가 없고 왼쪽 날짜가 '11.19'라
+            # 화면 상태가 unknown으로 남는다. 공지(덧글 수)가 아니면 카드를 읽는다.
+            from kakaotalk_rpa.platform.win.talkboard import (
+                _schedule_cards_visible,
+            )
 
-        cards = list_talkboard_vote_cards_win(panel.hwnd, title_patterns)
+            if not title_patterns or not _schedule_cards_visible(
+                panel.hwnd, title_patterns
+            ):
+                return []
+
+        cards = list_talkboard_vote_cards_win(
+            panel.hwnd, title_patterns, include_date_only=include_date_only
+        )
         if not title_patterns:
             # Mac 과 동일: 패턴 없으면 VOTE_CARD_HINTS 매칭만
             cards = [
@@ -4542,6 +4656,7 @@ def _click_talkboard_vote_title(
     title_element: Any = None,
     target_date_labels: Sequence[str] = (),
     row_index: Optional[int] = None,
+    board_tab: str = "vote",
 ) -> dict:
     """톡게시판 목록에서 투표 카드 클릭 후 상세 진입 검증."""
     from kakaotalk_rpa.platform.loader import current_platform
@@ -4567,6 +4682,7 @@ def _click_talkboard_vote_title(
             target_date_labels=target_date_labels,
             row_index=row_index,
             click_pos=click_pos,
+            board_tab=board_tab,
         )
 
     el = title_element
@@ -4695,6 +4811,8 @@ def harvest_urls_from_current_screen(
     — `load_comments_and_harvest_urls_via_click`에 그대로 전달해 이미 확보한
     순번 구간을 스킵하게 한다(2026-07-09 사용자 요청).
     """
+    from kakaotalk_rpa.vote_merge import merged_max_seq
+
     log = StepLog()
     load_info = load_comments_and_harvest_urls_via_click(
         pid, skip_prep=True, resume_from_seq=resume_from_seq, known_urls=known_urls
@@ -4733,19 +4851,58 @@ def harvest_urls_from_current_screen(
     }
 
 
+def _schedule_list_fingerprint(pid: int) -> str:
+    panel = _talkboard_panel(pid, chat_hwnd=_session_chat_hwnd)
+    hwnd = getattr(panel, "hwnd", None) if panel else None
+    if not hwnd:
+        return ""
+    from kakaotalk_rpa.platform.win.talkboard import _panel_texts
+
+    return "\n".join(t.strip() for t in _panel_texts(hwnd) if t.strip())
+
+
+def _scroll_schedule_list_to_bottom(pid: int, *, max_steps: int = 8) -> None:
+    """일정 목록은 날짜순이라 최신이 맨 아래다. 화면이 더 안 바뀔 때까지 내린다."""
+    from kakaotalk_rpa.console import trace
+
+    prev = _schedule_list_fingerprint(pid)
+    for step in range(max_steps):
+        center = _vote_comment_scroll_center(pid, y_fraction=0.55)
+        if not center:
+            trace("일정목록 스크롤 위치 없음")
+            return
+        mouse_scroll_at(center[0], center[1], lines=-6, times=2)
+        time.sleep(0.4)
+        _invalidate_talkboard_ocr(pid)
+        current = _schedule_list_fingerprint(pid)
+        if current and current == prev:
+            trace(f"일정목록 맨 아래 도달 (스크롤 {step + 1}회)")
+            return
+        prev = current
+    trace(f"일정목록 스크롤 {max_steps}회 후 중단")
+
+
 def _list_votes_until(
     pid: int,
     patterns: Sequence[str],
     accept: Any,
     *,
     max_scrolls: int = 3,
+    newest_at_bottom: bool = False,
 ) -> List[tuple[Any, str, float]]:
     """
     투표 목록을 읽되, accept(cards)가 참이 될 때까지 목록을 아래로 조금씩
     스크롤하며 다시 읽는다. 내일 투표가 이미 올라온 밤 시간에는 오늘 투표가
     "종료된 투표" 아래로 밀려 첫 화면에 안 보인다(2026-11-15 실측).
     끝까지 못 찾으면 마지막으로 읽은 목록을 그대로 돌려준다.
+
+    일정 탭은 최신이 아래라, 찾기 전에 목록 맨 아래까지 내린다.
     """
+    if newest_at_bottom:
+        _scroll_schedule_list_to_bottom(pid)
+        return list_talkboard_votes(
+            pid, title_patterns=patterns, include_date_only=True
+        )
     cards = list_talkboard_votes(pid, title_patterns=patterns)
     for _ in range(max_scrolls):
         if accept(cards):
@@ -4859,12 +5016,16 @@ def extract_vote_urls_for_room(
     end_times = list(settings.end_times or [])
     prior_votes = list((prior_room or {}).get("votes") or [])
     today = date.today().isoformat()
+    pattern_count = len(patterns) or 1
+    board_tabs = [settings.board_tab_for_index(i) for i in range(pattern_count)]
+    primary_tab = board_tabs[0]
     if patterns:
         log.add(
             "투표_설정",
             True,
             CHANNEL_LOGIC,
-            f"count={settings.effective_count()}, patterns={list(patterns)}",
+            f"count={settings.effective_count()}, patterns={list(patterns)}, "
+            f"tabs={board_tabs}",
         )
     else:
         log.add(
@@ -4882,8 +5043,11 @@ def extract_vote_urls_for_room(
     # 하나로 좁혀 실행하면(투표고유번호 42 등) count·patterns가 1개로 보이지만
     # room_ids는 방 전체 투표 수만큼 그대로 남아 있어 그걸로 구분한다.
     target_labels = settings.target_date_labels()
+    # 일정 탭으로 지정된 방은 공지 목록을 거치지 않는다.
     if (
-        settings.effective_count() == 1
+        primary_tab == "vote"
+        and all(tab == "vote" for tab in board_tabs)
+        and settings.effective_count() == 1
         and len(patterns) == 1
         and len(settings.room_ids or []) <= 1
         and target_labels
@@ -4898,9 +5062,16 @@ def extract_vote_urls_for_room(
                     "vote_detail": {"primary_date": notice_date},
                 }
             else:
-                board = open_talkboard_vote_tab(pid, room_name, board=board)
+                board = open_talkboard_vote_tab(
+                    pid, room_name, board=board, title_patterns=patterns
+                )
     else:
-        board = open_talkboard_vote_tab(pid, room_name)
+        board = open_talkboard_vote_tab(
+            pid,
+            room_name,
+            board_tab=primary_tab,
+            title_patterns=patterns,
+        )
     # open_talkboard 가 이미 [단계] 출력함 — 항목만 병합
     log.entries.extend(board.get("steps") or [])
     if board.get("status") != "ok":
@@ -5058,19 +5229,22 @@ def extract_vote_urls_for_room(
             "vote_detail_ready": True,
         }
 
+    schedule_list = bool(board_tabs) and all(tab == "schedule" for tab in board_tabs)
     cards = _list_votes_until(
         pid,
         patterns,
         lambda c: len(select_vote_cards(c, settings)) >= settings.effective_count(),
+        newest_at_bottom=schedule_list,
     )
     all_titles = [t for _e, t, _y in cards]
-    selected = select_vote_cards(cards, settings)
+    selected = select_vote_cards(cards, settings, newest_at_bottom=schedule_list)
     selected_titles = [t for _e, t in selected]
+    order_label = "아래가 최신" if schedule_list else "최신순"
     log.add(
         "투표_후보_선정",
         bool(selected),
         CHANNEL_AX,
-        f"목록(최신순) {all_titles[:8]} → 선택 {selected_titles}",
+        f"목록({order_label}) {all_titles[:8]} → 선택 {selected_titles}",
     )
 
     if not selected:
@@ -5124,7 +5298,11 @@ def extract_vote_urls_for_room(
             votes_out.append(dict(prior_vote))
             continue
 
-        if not _ensure_on_vote_list(pid, room_name, patterns, log, prefix):
+        vote_tab = settings.board_tab_for_index(idx) if patterns else primary_tab
+        list_patterns = [pattern] if pattern else patterns
+        if not _ensure_on_vote_list(
+            pid, room_name, list_patterns, log, prefix, board_tab=vote_tab
+        ):
             log.add(
                 f"{prefix}_제목_클릭",
                 False,
@@ -5137,6 +5315,7 @@ def extract_vote_urls_for_room(
             pid,
             patterns,
             lambda c, wanted=vote_title: any(t == wanted for _e, t, _y in c),
+            newest_at_bottom=vote_tab == "schedule",
         )
         title_el_now = next(
             (e for e, t, _y in cards_now if t == vote_title),
@@ -5157,6 +5336,7 @@ def extract_vote_urls_for_room(
             title_element=title_el_now,
             target_date_labels=settings.target_date_labels(),
             row_index=settings.effective_row_index(),
+            board_tab=vote_tab,
         )
         log.add(
             f"{prefix}_제목_클릭",

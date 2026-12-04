@@ -13,6 +13,21 @@ from typing import List, Optional
 DEFAULT_REGISTRY = Path("rooms.json")
 _VOTE_MM_DD = re.compile(r"^(\d{1,2})\s*/\s*(\d{1,2})$")
 
+BOARD_TAB_VOTE = "vote"
+BOARD_TAB_SCHEDULE = "schedule"
+# 서버 room_id. 투표고유번호 11·21·31·51·52·71은 일정 탭, 나머지는 투표 탭.
+# rooms.json의 board_tabs를 고치면 이 기본값보다 그 값이 우선한다.
+DEFAULT_SCHEDULE_ROOM_IDS = frozenset({4, 5, 6, 2, 13, 9})
+
+
+def normalize_board_tab(value: object) -> Optional[str]:
+    text = str(value or "").strip().lower()
+    if text in (BOARD_TAB_SCHEDULE, "일정"):
+        return BOARD_TAB_SCHEDULE
+    if text in (BOARD_TAB_VOTE, "투표"):
+        return BOARD_TAB_VOTE
+    return None
+
 
 class RoomRegistryLoadError(RuntimeError):
     """서버에서 방 목록을 받지 못했고 로컬 rooms.json 캐시도 없을 때."""
@@ -66,6 +81,9 @@ class VoteSettings:
       room_id. 패턴이 없는 방은 원소 1개짜리로 취급. 값이 있는 패턴만
       추출 완료 후 그 room_id로 URL 목록을 API에 동기화한다(비어 있으면
       해당 패턴은 동기화하지 않음).
+    - board_tabs: title_patterns와 같은 순서로 "vote"(투표 탭) 또는
+      "schedule"(일정 탭). 비어 있으면 투표 탭. 댓글 수집은 같고, 목록을
+      여는 탭만 다르다.
     """
 
     count: int = 1
@@ -75,6 +93,7 @@ class VoteSettings:
     list_anchor_date: Optional[str] = None
     end_times: List[str] = field(default_factory=list)
     room_ids: List[int] = field(default_factory=list)
+    board_tabs: List[str] = field(default_factory=list)
 
     def room_id_for_index(self, idx: int) -> Optional[int]:
         if 0 <= idx < len(self.room_ids):
@@ -108,6 +127,14 @@ class VoteSettings:
             return max(0, (anchor - target).days)
         return max(0, int(self.row_index or 0))
 
+    def board_tab_for_index(self, idx: int) -> str:
+        """이 패턴을 일정 탭에서 찾을지 투표 탭에서 찾을지. 기본은 투표 탭."""
+        if 0 <= idx < len(self.board_tabs):
+            tab = normalize_board_tab(self.board_tabs[idx])
+            if tab:
+                return tab
+        return BOARD_TAB_VOTE
+
     def target_date_labels(self, *, today: Optional[date] = None) -> tuple[str, ...]:
         """제목 문자열 매칭용 MM/DD 라벨."""
         target = self._resolved_target_date(today=today)
@@ -130,6 +157,8 @@ class VoteSettings:
             out["end_times"] = list(self.end_times)
         if self.room_ids:
             out["room_ids"] = list(self.room_ids)
+        if self.board_tabs:
+            out["board_tabs"] = list(self.board_tabs)
         return out
 
     @classmethod
@@ -154,6 +183,15 @@ class VoteSettings:
         elif isinstance(room_ids, (int, str)):
             room_ids = [room_ids]
         room_ids = [int(r) for r in room_ids if str(r).strip()]
+        board_tabs = data.get("board_tabs") or []
+        if isinstance(board_tabs, str):
+            board_tabs = [board_tabs] if board_tabs.strip() else []
+        board_tabs = [normalize_board_tab(raw) or BOARD_TAB_VOTE for raw in board_tabs]
+        if not data.get("board_tabs") and room_ids:
+            board_tabs = [
+                BOARD_TAB_SCHEDULE if rid in DEFAULT_SCHEDULE_ROOM_IDS else BOARD_TAB_VOTE
+                for rid in room_ids
+            ]
         if target_date:
             target_date = str(target_date).strip() or None
         if list_anchor_date:
@@ -168,6 +206,7 @@ class VoteSettings:
             list_anchor_date=list_anchor_date,
             end_times=end_times,
             room_ids=room_ids,
+            board_tabs=board_tabs,
         )
 
 
@@ -324,6 +363,51 @@ def vote_list_starts_at(
     return min(window.start for window in windows)
 
 
+def _saved_board_tabs_by_room_id(saved: Optional[dict]) -> dict[int, str]:
+    """이전에 저장해 둔 rooms.json에서 room_id별 탭 선택을 읽는다."""
+    found: dict[int, str] = {}
+    if not saved:
+        return found
+    for room in saved.get("rooms") or []:
+        votes = room.get("votes") or {}
+        room_ids = votes.get("room_ids") or []
+        tabs = votes.get("board_tabs") or []
+        for idx, room_id in enumerate(room_ids):
+            if idx >= len(tabs):
+                continue
+            tab = normalize_board_tab(tabs[idx])
+            if tab and str(room_id).strip():
+                found[int(room_id)] = tab
+    return found
+
+
+def apply_board_tabs(payload: dict, saved: Optional[dict] = None) -> dict:
+    """
+    패턴마다 일정/투표 탭을 붙인다.
+
+    이미 rooms.json에 적어 둔 값이 있으면 그걸 유지하고, 없는 room_id만
+    기본값(일정: 1·2·3포, 달달, 하트 / 투표: 2분방, 짧은저녁)을 쓴다.
+    서버 갱신이 파일을 다시 써도 사용자가 고친 탭은 남는다.
+    """
+    saved_tabs = _saved_board_tabs_by_room_id(saved)
+    for room in payload.get("rooms") or []:
+        votes = room.setdefault("votes", {})
+        patterns = list(votes.get("title_patterns") or [])
+        room_ids = [int(r) for r in (votes.get("room_ids") or []) if str(r).strip()]
+        count = len(patterns) or len(room_ids) or 1
+        tabs: List[str] = []
+        for idx in range(count):
+            room_id = room_ids[idx] if idx < len(room_ids) else None
+            if room_id is not None and room_id in saved_tabs:
+                tabs.append(saved_tabs[room_id])
+            elif room_id is not None and room_id in DEFAULT_SCHEDULE_ROOM_IDS:
+                tabs.append(BOARD_TAB_SCHEDULE)
+            else:
+                tabs.append(BOARD_TAB_VOTE)
+        votes["board_tabs"] = tabs
+    return payload
+
+
 def _group_api_rooms(rows: List[dict]) -> dict:
     """
     서버 `get_chat_rooms` 응답(행 하나 = 방 하나의 투표 패턴 하나, 예:
@@ -429,10 +513,16 @@ class RoomRegistry:
 
         api_ok = False
         last_exc: Optional[BaseException] = None
+        saved_payload: Optional[dict] = None
+        if path.exists():
+            try:
+                saved_payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                saved_payload = None
         for attempt in range(3):
             try:
                 rows = fetch_authorized_rooms()
-                payload = _group_api_rooms(rows)
+                payload = apply_board_tabs(_group_api_rooms(rows), saved_payload)
                 path.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
                 )

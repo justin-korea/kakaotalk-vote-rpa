@@ -671,6 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="이전 결과를 무시하고 모든 방을 처음부터 다시 추출",
     )
     p.add_argument(
+        "--unattended",
+        action="store_true",
+        help="예약 실행 — 시작 Enter 확인을 건너뛴다. 대화창이 열려 있으면 기다리지 않고 종료한다.",
+    )
+    p.add_argument(
         "--manual",
         action="store_true",
         help=(
@@ -683,13 +688,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def print_startup_guide() -> None:
+def print_startup_guide(*, unattended: bool = False) -> None:
     print("=" * 60)
     print("[안내] 시작 전 아래 상태를 확인해주세요")
     print("  1. PC 카카오톡이 실행되어 있어야 합니다.")
     print("  2. 카카오톡이 '채팅 목록' 화면 상태여야 합니다.")
     print("  3. 현재 열려 있는 채팅방/톡게시판 창을 모두 닫아주세요.")
     print("=" * 60)
+    if unattended:
+        print("[예약] Enter 확인 없이 진행합니다.")
+        return
     input("준비가 되었으면 Enter를 눌러 계속 진행하세요...")
 
 
@@ -708,7 +716,7 @@ def _open_chat_window_titles() -> List[str]:
         return []
 
 
-def confirm_chat_windows_closed(max_rounds: int = 3) -> bool:
+def confirm_chat_windows_closed(max_rounds: int = 3, *, unattended: bool = False) -> bool:
     """
     자동 모드 시작 전에 다른 대화창이 열려 있으면 알려주고 닫을 때까지 기다린다.
 
@@ -721,6 +729,8 @@ def confirm_chat_windows_closed(max_rounds: int = 3) -> bool:
         titles = _open_chat_window_titles()
         if not titles:
             return True
+        if unattended:
+            break
         print("[확인] 아직 열려 있는 카카오톡 대화창이 있습니다. 닫지 않으면 방 검색 입력이")
         print("       그 창으로 들어가 모든 방이 실패합니다:")
         for title in titles:
@@ -755,12 +765,15 @@ def _narrow_room_to_pattern(room: RoomRecord, pattern: str) -> RoomRecord:
     idx = patterns.index(pattern)
     end_times = list(room.votes.end_times)
     filtered_end_times = [end_times[idx]] if idx < len(end_times) else []
+    board_tabs = list(room.votes.board_tabs)
+    filtered_tabs = [board_tabs[idx]] if idx < len(board_tabs) else []
     return dataclasses.replace(
         room,
         votes=dataclasses.replace(
             room.votes,
             title_patterns=[pattern],
             end_times=filtered_end_times,
+            board_tabs=filtered_tabs,
             count=1,
         ),
     )
@@ -800,7 +813,8 @@ def _print_room_list(entries: List[tuple[int, int, RoomRecord, Optional[str]]]) 
         vote_id = room_seq * 10 + vote_seq
         multi = votes_per_room.get(room_seq, 1) > 1
         label = f"{room.name} ({pattern})" if (multi and pattern) else room.name
-        print(f"{vote_id} : {label}")
+        tab_name = "일정" if room.votes.board_tab_for_index(vote_seq - 1) == "schedule" else "투표"
+        print(f"{vote_id} : {label} [{tab_name}]")
     print("=" * 60)
 
 
@@ -928,8 +942,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.manual:
         print_manual_mode_guide()
     else:
-        print_startup_guide()
-        if not confirm_chat_windows_closed():
+        print_startup_guide(unattended=args.unattended)
+        if not confirm_chat_windows_closed(unattended=args.unattended):
             return 1
     try:
         registry = RoomRegistry.load_authorized(args.registry)

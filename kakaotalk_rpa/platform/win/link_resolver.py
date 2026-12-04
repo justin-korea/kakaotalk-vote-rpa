@@ -7,9 +7,9 @@
 
 주의: 카카오톡이 링크를 열 때 새 창을 만들지 않고 "가장 최근에 사용된" 브라우저
 창을 재사용한다(2026-07-06 실측: 일반 클릭·Ctrl+클릭 모두 새 탭이 아니라 같은
-창을 재사용해 다른 페이지로 이동시킴). 사용자의 기존 브라우저 작업(다른 탭)을
-건드리지 않기 위해, 이 모듈은 전용 브라우저 창을 새로 띄워 그 창이 "재사용 대상"이
-되도록 만든 뒤, 작업이 끝나면 그 창만 닫는다.
+창을 재사용해 다른 페이지로 이동시킴). `chrome.exe --new-window`만으로는 이미
+켜 둔 Chrome·Edge 프로세스에 붙어 쓰던 창에 탭이 열린다. 그래서 추출용
+프로필(`--user-data-dir`)을 따로 두고, 주소는 그 창에서만 연다.
 """
 
 from __future__ import annotations
@@ -37,6 +37,34 @@ _BROWSER_CANDIDATES = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 )
+
+
+def dedicated_browser_profile_dir() -> str:
+    """사용자가 쓰는 Chrome·Edge 프로필과 겹치지 않는 추출 전용 폴더."""
+    root = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "."
+    path = os.path.join(root, "KakaoVoteExtractor", "browser-profile")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def browser_launch_command(exe: str, url: str, *, new_window: bool) -> list[str]:
+    """전용 프로필로만 브라우저를 띄우는 인자.
+
+    new_window=True는 처음 창을 만들 때. 이어서 여는 주소는 그 창의 탭으로
+    들어가게 new_window를 끄면, 보고 있는 창의 주소창이 바뀐다.
+    """
+    args = [
+        exe,
+        f"--user-data-dir={dedicated_browser_profile_dir()}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-extensions",
+    ]
+    if new_window:
+        args.append("--new-window")
+    args.append(url)
+    return args
 
 
 def _find_browser_exe() -> Optional[str]:
@@ -106,25 +134,18 @@ def position_dedicated_browser_window(hwnd: int) -> None:
 
 def open_dedicated_browser_window(url: str = "about:blank") -> Optional[int]:
     """
-    전용 브라우저 창을 새로 띄우고 hwnd를 반환한다.
-    사용자가 이미 열어둔 브라우저 창/탭은 건드리지 않는다 — 링크 클릭 시
-    재사용 대상이 이 창이 되도록, 띄운 뒤 바로 포그라운드로 올린다. 카톡
-    창들과 겹치지 않도록 왼쪽 위 작은 영역으로 옮겨둔다.
+    전용 프로필의 브라우저 창을 새로 띄우고 hwnd를 반환한다.
+    이미 켜 둔 Chrome·Edge에는 붙지 않는다. 카톡 창들과 겹치지 않도록
+    왼쪽 위 작은 영역으로 옮겨둔다.
     """
     before = _all_top_level_hwnds()
-    launched = False
     exe = _find_browser_exe()
-    if exe:
-        try:
-            subprocess.Popen([exe, "--new-window", url], shell=False)
-            launched = True
-        except Exception:
-            launched = False
-    if not launched:
-        try:
-            os.startfile(url)  # type: ignore[attr-defined]
-        except Exception:
-            return None
+    if not exe:
+        return None
+    try:
+        subprocess.Popen(browser_launch_command(exe, url, new_window=True), shell=False)
+    except Exception:
+        return None
 
     hwnd = _find_new_browser_window(before)
     if hwnd:
@@ -139,24 +160,37 @@ def open_dedicated_browser_window(url: str = "about:blank") -> Optional[int]:
 
 
 def open_url_in_browser(url: str) -> None:
-    """가장 최근에 쓴 브라우저 창(전용 창)의 새 탭으로 url을 연다.
+    """전용 프로필 브라우저의 현재 창에 url을 연다.
 
     댓글 원문을 클립보드로 읽으면 단축 주소(naver.me 등)가 글자 그대로
     들어온다 — 카카오톡에서 링크를 클릭하는 대신 이 함수로 직접 열고
     `click_link_and_resolve_url`의 주소창 대기 로직을 그대로 재사용해 최종
-    주소를 얻는다(2026-11-15 사용자 요청).
+    주소를 얻는다(2026-11-15 사용자 요청). 실행 중인 사용자 브라우저로는
+    넘기지 않는다.
     """
     exe = _find_browser_exe()
-    if exe:
-        try:
-            subprocess.Popen([exe, url], shell=False)
-            return
-        except Exception:
-            pass
+    if not exe:
+        return
     try:
-        os.startfile(url)  # type: ignore[attr-defined]
+        subprocess.Popen(browser_launch_command(exe, url, new_window=False), shell=False)
     except Exception:
         pass
+
+
+def open_comment_link_at(x: float, y: float) -> None:
+    """댓글 좌표의 주소를 전용 브라우저에서만 연다.
+
+    그 자리를 왼쪽 클릭하면 카카오톡이 기본 브라우저(지금 쓰는 창)로 연다.
+    우클릭 복사로 주소를 얻은 뒤 전용 창에만 넣는다.
+    """
+    from kakaotalk_rpa.platform.win.comment_clipboard import copy_comment_at
+    from kakaotalk_rpa.url_extractor import extract_urls
+
+    text = copy_comment_at(int(x), int(y)) or ""
+    urls = extract_urls(text)
+    if not urls:
+        return
+    open_url_in_browser(urls[0])
 
 
 def read_address_bar(hwnd: int) -> Optional[str]:

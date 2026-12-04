@@ -17,9 +17,12 @@ from kakaotalk_rpa.platform.base import AccessibilityError
 WM_GETTEXT = 0x000D
 WM_GETTEXTLENGTH = 0x000E
 
-# 메인 창 기준 상대 비율 (실측 580×1004 창: 탭 131,25 / 필터 124,95 326×23)
-_CHAT_TAB_X_FRAC = 131.0 / 580.0
-_CHAT_TAB_Y_OFFSET = 25.0
+# 채팅 탭: 현재 카카오톡은 왼쪽 세로 아이콘 줄(친구 → 채팅 순)이라 창 왼쪽 위 기준
+# 고정 px (2026-12-04 실측: 640×1032 창에서 보정값 35,116 — 아이콘은 창 크기와
+# 무관하게 같은 자리). 예전 상단 가로 탭(131/580, 25)은 친구 탭에 머무는 원인이었다.
+_CHAT_TAB_X_PX = 35.0
+_CHAT_TAB_Y_PX = 116.0
+# 메인 창 기준 상대 비율 (실측 580×1004 창: 필터 124,95 326×23)
 _FILTER_X_FRAC = 124.0 / 580.0
 _FILTER_Y_OFFSET = 95.0
 _FILTER_W_FRAC = 326.0 / 580.0
@@ -572,21 +575,6 @@ def _collect_edits(pid: int) -> List[WinEdit]:
     return unique
 
 
-def _tab_edits(edits: List[WinEdit], main_hwnd: int) -> List[WinEdit]:
-    """상단 탭 아이콘 행 — 작은 Edit (채팅·친구·…)."""
-    main_top = win32gui.GetWindowRect(main_hwnd)[1]
-    tabs: List[WinEdit] = []
-    for e in edits:
-        if e.width > 60 or e.height > 40:
-            continue
-        if e.rect[1] - main_top > 90:
-            continue
-        if e.width < 20:
-            tabs.append(e)
-    tabs.sort(key=lambda x: x.rect[0])
-    return tabs
-
-
 def _main_rect(pid: int) -> tuple[int, int, int, int]:
     return win32gui.GetWindowRect(find_main_hwnd(pid))
 
@@ -597,8 +585,8 @@ def _chat_tab_point(main: tuple[int, int, int, int]) -> tuple[float, float]:
     pt = screen_point(POINT_CHAT_TAB, main)
     if pt:
         return pt
-    l, t, r, _ = main
-    return l + (r - l) * _CHAT_TAB_X_FRAC, t + _CHAT_TAB_Y_OFFSET
+    l, t, _, _ = main
+    return l + _CHAT_TAB_X_PX, t + _CHAT_TAB_Y_PX
 
 
 def _virtual_filter_rect(main: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -689,23 +677,10 @@ def is_chat_tab_active(pid: int) -> bool:
 
 
 def ensure_chat_tab(pid: int) -> None:
-    """채팅 탭 클릭 (보정 좌표 우선)."""
+    """채팅 탭 클릭 (보정 좌표 우선, 없으면 왼쪽 아이콘 줄 기본 위치)."""
     from kakaotalk_rpa.ax import click_at
-    from kakaotalk_rpa.platform.win.layout import POINT_CHAT_TAB, screen_point
 
-    main = _main_rect(pid)
-    pt = screen_point(POINT_CHAT_TAB, main)
-    if pt:
-        click_at(pt[0], pt[1])
-        time.sleep(0.35)
-        return
-
-    edits = _collect_edits(pid)
-    tabs = _tab_edits(edits, find_main_hwnd(pid)) if edits else []
-    if tabs:
-        cx, cy = tabs[0].center
-    else:
-        cx, cy = _chat_tab_point(main)
+    cx, cy = _chat_tab_point(_main_rect(pid))
     click_at(cx, cy)
     time.sleep(0.35)
 
